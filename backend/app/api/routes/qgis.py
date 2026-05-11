@@ -74,6 +74,8 @@ QGIS_INSTALL_PATH = os.getenv("QGIS_INSTALL_PATH", get_qgis_install_path())
 # 空间分析结果输出目录
 OUTPUTS_DIR = Path(os.getenv("OUTPUTS_DIR", "outputs"))
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+EXPORTS_DIR = Path(os.getenv("EXPORTS_DIR", "exports"))
+EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def build_qgis_code():
@@ -992,3 +994,257 @@ async def export_result_as_geojson(filename: str):
     except Exception as e:
         logger.error(f"导出GeoJSON失败: {str(e)}")
         raise HTTPException(status_code=500, detail=f"导出失败: {str(e)}")
+
+
+class AnalysisReportRequest(BaseModel):
+    result_files: list[str]
+    source_categories: Optional[list[str]] = None
+    target_categories: Optional[list[str]] = None
+    analysis_type: str = "conflict_detect"
+
+
+class ExportReportRequest(BaseModel):
+    report_name: str
+    result_files: list[str]
+    report_json: dict
+
+
+@router.post("/analysis-report")
+async def generate_analysis_report(request: AnalysisReportRequest):
+    """生成结构化分析报告 JSON（6章模板），用于 LLM 填充自然语言"""
+    report = {
+        "report_title": "三区三线冲突检测分析报告",
+        "generated_at": str(Path(".").stat().st_mtime),
+        "analysis_type": request.analysis_type,
+        "chapter_1_project_overview": {
+            "analysis_date": __import__("datetime").datetime.now().isoformat(),
+            "data_sources": request.source_categories or [],
+            "target_layers": request.target_categories or [],
+            "detection_purpose": "冲突检测" if request.analysis_type == "conflict_detect" else "面积统计",
+            "coordinate_system": "EPSG:4326 (CGCS2000)",
+        },
+        "chapter_2_methods": {
+            "technical_route": "数据预处理 → 空间叠加相交分析(Intersection) → 冲突图斑生成 → 面积计算 → 合规判定",
+            "algorithms_used": ["intersection"],
+            "software": "QGIS Python API + geopandas",
+            "area_calculation": "pyproj 测地面积计算",
+        },
+        "chapter_3_conflict_results": {
+            "summary_table": [],
+            "details": [],
+        },
+        "chapter_4_conflict_classification": {
+            "management_boundary_conflicts": [],
+            "total_classified": 0,
+        },
+        "chapter_5_compliance_conclusion": {
+            "overall_result": "pending",
+            "conclusions": [],
+        },
+        "chapter_6_recommendations": [],
+    }
+
+    import geopandas as gpd
+
+    for filename in request.result_files:
+        file_path = OUTPUTS_DIR / filename
+        if not file_path.exists():
+            report["chapter_3_conflict_results"]["details"].append({
+                "filename": filename,
+                "status": "not_found",
+                "error": "文件不存在",
+            })
+            continue
+
+        try:
+            if filename.endswith('.geojson') or filename.endswith('.json'):
+                with open(file_path, 'r', encoding='utf-8') as f:
+                    geojson = json.load(f)
+                stats = calculate_geodesic_area_sqkm(geojson)
+            elif filename.endswith('.shp'):
+                gdf = gpd.read_file(file_path)
+                if gdf.crs and gdf.crs != 'EPSG:4326':
+                    gdf = gdf.to_crs('EPSG:4326')
+                geojson = gdf.__geo_interface__
+                stats = calculate_geodesic_area_sqkm(geojson)
+            else:
+                continue
+
+            feature_count = stats["feature_count"]
+            total_area = stats["total_area_sqkm"]
+
+            detail = {
+                "filename": filename,
+                "feature_count": feature_count,
+                "polygon_count": stats["polygon_count"],
+                "total_area_sqkm": total_area,
+                "total_area_hectare": stats["total_area_hectare"],
+                "total_area_mu": stats["total_area_mu"],
+                "status": "conflict" if (feature_count > 0 and total_area > 0) else "ok",
+                "largest_feature_sqkm": 0.0,
+                "smallest_feature_sqkm": 0.0,
+            }
+
+            if stats.get("per_feature"):
+                areas = [f["area_sqkm"] for f in stats["per_feature"] if f["area_sqkm"] > 0]
+                if areas:
+                    detail["largest_feature_sqkm"] = round(max(areas), 6)
+                    detail["smallest_feature_sqkm"] = round(min(areas), 6)
+
+            report["chapter_3_conflict_results"]["details"].append(detail)
+
+            report["chapter_3_conflict_results"]["summary_table"].append({
+                "filename": filename,
+                "conflict_count": feature_count,
+                "total_area_sqkm": total_area,
+                "total_area_hectare": stats["total_area_hectare"],
+                "total_area_mu": stats["total_area_mu"],
+            })
+
+            if detail["status"] == "conflict":
+                report["chapter_4_conflict_classification"]["management_boundary_conflicts"].append({
+                    "filename": filename,
+                    "conflict_type": "管理边界冲突（空间重叠）",
+                    "coordinated_possible": total_area < 1.0,
+                })
+                report["chapter_4_conflict_classification"]["total_classified"] += 1
+
+        except Exception as e:
+            logger.error(f"处理结果文件 {filename} 失败: {e}")
+            report["chapter_3_conflict_results"]["details"].append({
+                "filename": filename,
+                "status": "error",
+                "error": str(e),
+            })
+
+    total_conflicts = sum(
+        1 for d in report["chapter_3_conflict_results"]["details"] if d.get("status") == "conflict"
+    )
+    total_area = sum(
+        d.get("total_area_sqkm", 0) for d in report["chapter_3_conflict_results"]["summary_table"]
+    )
+
+    if total_conflicts == 0 and len(report["chapter_3_conflict_results"]["details"]) > 0:
+        report["chapter_5_compliance_conclusion"]["overall_result"] = "通过"
+        report["chapter_5_compliance_conclusion"]["conclusions"].append({
+            "item": "三区三线管控",
+            "result": "符合",
+            "detail": "项目用地与三区三线管控要求不冲突",
+        })
+    elif total_conflicts > 0:
+        report["chapter_5_compliance_conclusion"]["overall_result"] = "有条件通过" if total_area < 1.0 else "不通过"
+        report["chapter_5_compliance_conclusion"]["conclusions"].append({
+            "item": "三区三线管控",
+            "result": report["chapter_5_compliance_conclusion"]["overall_result"],
+            "detail": f"存在 {total_conflicts} 处可协调冲突" if total_area < 1.0 else f"存在 {total_conflicts} 处冲突，总面积 {round(total_area, 4)} km²",
+        })
+
+    report["chapter_6_recommendations"] = [
+        "建议对冲突斑块进行现场核实",
+        "零星破碎斑块可通过微调优化减少冲突",
+        "刚性冲突区域建议调整项目选址方案",
+    ]
+
+    return {"success": True, "report": report}
+
+
+@router.post("/export-report")
+async def export_report(request: ExportReportRequest):
+    """将分析报告保存到 exports 目录，返回下载路径"""
+    from datetime import date
+
+    today = date.today().isoformat()
+    export_dir = EXPORTS_DIR / today / request.report_name
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+    json_path = export_dir / "冲突报告.json"
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(request.report_json, f, ensure_ascii=False, indent=2)
+
+    md_path = export_dir / "冲突报告.md"
+    md_content = _build_markdown_report(request.report_json)
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write(md_content)
+
+    for filename in request.result_files:
+        src = OUTPUTS_DIR / filename
+        if src.exists():
+            import shutil
+            shutil.copy2(src, export_dir / filename)
+
+    return {
+        "success": True,
+        "export_path": str(export_dir),
+        "files": [p.name for p in sorted(export_dir.iterdir()) if p.is_file()],
+    }
+
+
+def _build_markdown_report(report: dict) -> str:
+    """将报告 JSON 转换为 Markdown 文本"""
+    lines = []
+    lines.append(f"# {report.get('report_title', '三区三线冲突检测分析报告')}")
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+    lines.append("## 一、项目概况")
+    overview = report.get("chapter_1_project_overview", {})
+    lines.append(f"- 检测日期：{overview.get('analysis_date', '')}")
+    lines.append(f"- 数据来源：{', '.join(overview.get('data_sources', [])) or '未指定'}")
+    lines.append(f"- 检测目的：{overview.get('detection_purpose', '冲突检测')}")
+    lines.append(f"- 坐标系统：{overview.get('coordinate_system', 'EPSG:4326')}")
+    lines.append("")
+    lines.append("## 二、检测方法")
+    methods = report.get("chapter_2_methods", {})
+    lines.append(f"- 技术路线：{methods.get('technical_route', '')}")
+    lines.append(f"- 分析工具：{methods.get('software', 'QGIS + geopandas')}")
+    lines.append(f"- 面积计算：{methods.get('area_calculation', 'pyproj 测地面积计算')}")
+    lines.append("")
+    lines.append("## 三、冲突检测结果")
+    lines.append("")
+    lines.append("| 文件名 | 冲突斑块数 | 总面积(km²) | 总面积(ha) | 总面积(亩) |")
+    lines.append("|--------|-----------|------------|-----------|----------|")
+    for row in report.get("chapter_3_conflict_results", {}).get("summary_table", []):
+        lines.append(
+            f"| {row.get('filename', '')} | {row.get('conflict_count', 0)} "
+            f"| {row.get('total_area_sqkm', 0)} | {row.get('total_area_hectare', 0)} "
+            f"| {row.get('total_area_mu', 0)} |"
+        )
+    lines.append("")
+    lines.append("## 四、冲突分类")
+    for item in report.get("chapter_4_conflict_classification", {}).get("management_boundary_conflicts", []):
+        lines.append(f"- {item.get('filename', '')}：{item.get('conflict_type', '')}")
+    lines.append("")
+    lines.append("## 五、合规性审查结论")
+    conclusion = report.get("chapter_5_compliance_conclusion", {})
+    lines.append(f"**综合结论：{conclusion.get('overall_result', 'pending')}**")
+    for c in conclusion.get("conclusions", []):
+        lines.append(f"- {c.get('item', '')}：{c.get('result', '')} — {c.get('detail', '')}")
+    lines.append("")
+    lines.append("## 六、建议与处置方案")
+    for r in report.get("chapter_6_recommendations", []):
+        lines.append(f"- {r}")
+    return "\n".join(lines)
+
+
+@router.get("/export-history")
+async def list_export_history():
+    """列出所有导出记录，按日期分组"""
+    history: list[dict] = []
+    if not EXPORTS_DIR.exists():
+        return {"success": True, "history": history}
+
+    for date_dir in sorted(EXPORTS_DIR.iterdir(), reverse=True):
+        if not date_dir.is_dir():
+            continue
+        for report_dir in sorted(date_dir.iterdir()):
+            if not report_dir.is_dir():
+                continue
+            files = [{"name": f.name, "size": f.stat().st_size} for f in sorted(report_dir.iterdir()) if f.is_file()]
+            history.append({
+                "date": date_dir.name,
+                "report_name": report_dir.name,
+                "files": files,
+                "file_count": len(files),
+            })
+
+    return {"success": True, "history": history}

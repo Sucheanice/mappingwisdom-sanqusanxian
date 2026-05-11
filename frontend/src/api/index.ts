@@ -96,6 +96,24 @@ export const qgisApi = {
   runComplianceCheck() {
     return api.post("/v1/qgis/compliance-check")
   },
+  generateReport(payload: {
+    result_files: string[]
+    source_categories?: string[]
+    target_categories?: string[]
+    analysis_type?: string
+  }) {
+    return api.post("/v1/qgis/analysis-report", payload)
+  },
+  exportReport(payload: {
+    report_name: string
+    result_files: string[]
+    report_json: Record<string, any>
+  }) {
+    return api.post("/v1/qgis/export-report", payload)
+  },
+  getExportHistory() {
+    return api.get("/v1/qgis/export-history")
+  },
 }
 
 export default api
@@ -103,5 +121,8 @@ export default api
 export const aiApi = {
   chat(message: string, context = "") {
     return api.post("/v1/ai/chat", { message, context }, { timeout: 130000 })
+  },
+  generateReportNarrative(reportJson: Record<string, any>) {
+    return api.post("/v1/ai/generate-report", { report_json: reportJson }, { timeout: 130000 })
   },
 }

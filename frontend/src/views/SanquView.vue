@@ -15,43 +15,82 @@
     <div class="panel upload-panel" :class="{ expanded: uploadExpanded, dragging: draggingPanel === 'upload' }"
          :style="{ left: panelPositions.upload.left + 'px', top: panelPositions.upload.top + 'px' }">
       <div class="panel-header drag-handle" @mousedown="(e) => startDrag(e, 'upload')" @click="uploadExpanded = !uploadExpanded">
-        <template v-if="!uploadExpanded"><span class="panel-title">三区三线分类上传</span><span class="panel-toggle">展开 ▼</span></template>
-        <template v-else><span class="panel-title">三区三线分类上传</span><span class="panel-toggle">收起 ▲</span></template>
+        <template v-if="!uploadExpanded"><span class="panel-title">AI 引导上传</span><span class="panel-toggle">展开 ▼</span></template>
+        <template v-else><span class="panel-title">AI 引导上传</span><span class="panel-toggle">收起 ▲</span></template>
       </div>
       <div v-if="uploadExpanded" class="panel-body">
-        <p class="section-desc">每类可上传多个 SHP 文件，自动编号区分</p>
-        <div class="upload-content">
-          <div v-for="cat in categories" :key="cat.key" class="category-card">
+        <template v-if="workflow.state.value === 'INTENT_PARSING'">
+          <p class="section-desc">请在下方聊天栏描述您的分析需求，AI 将引导您分步上传数据。</p>
+          <p class="upload-note">例如："我想检测城镇空间和生态红线的冲突"</p>
+        </template>
+        <template v-else-if="workflow.state.value === 'WAITING_UPLOAD'">
+          <p class="section-desc">当前上传：<strong>{{ workflow.currentUploadType.value ? getCatLabel(workflow.currentUploadType.value) : '' }}</strong></p>
+          <div class="category-card current-upload-type">
             <div class="cat-header">
-              <span class="cat-dot" :style="{ background: cat.color }"></span>
-              <span class="cat-name">{{ cat.label }}</span>
-              <span v-if="categoryCounters[cat.key]" class="cat-counter">已上传 {{ categoryCounters[cat.key] }} 个</span>
+              <span class="cat-dot" :style="{ background: getCatColor(workflow.currentUploadType.value) }"></span>
+              <span class="cat-name">{{ getCatLabel(workflow.currentUploadType.value) || '未知类型' }}</span>
+              <span v-if="categoryCounters[workflow.currentUploadType.value]" class="cat-counter">已上传 {{ categoryCounters[workflow.currentUploadType.value] }} 个</span>
             </div>
-            <p class="cat-desc">{{ cat.description }}</p>
-            <el-button size="small" class="upload-btn" :disabled="uploadingCat === cat.key" :loading="uploadingCat === cat.key">
+            <el-button size="small" class="upload-btn" :disabled="uploadingCat === workflow.currentUploadType.value" :loading="uploadingCat === workflow.currentUploadType.value">
               <input
                 type="file"
                 accept=".shp,.shx,.dbf,.prj,.sbn,.sbx,.xml,.cpg"
                 multiple
                 class="file-input-overlay"
-                @change="(e: Event) => handleCategoryUpload(e, cat.key)"
+                @change="(e: Event) => handleCategoryUpload(e, workflow.currentUploadType.value!)"
               />
               选择文件
             </el-button>
-            <div v-if="categoryFiles[cat.key]?.length" class="cat-files">
-              <div v-for="(f, i) in categoryFiles[cat.key]" :key="i" class="cat-file-row">
+            <div v-if="categoryFiles[workflow.currentUploadType.value]?.length" class="cat-files">
+              <div v-for="(f, i) in categoryFiles[workflow.currentUploadType.value]" :key="i" class="cat-file-row">
                 <span class="cat-file-name">{{ f.shpName }}</span>
                 <span class="cat-file-count">{{ f.fileCount }} 文件</span>
               </div>
             </div>
           </div>
+          <div v-if="workflow.pendingTypes.value.length > 1" class="pending-types-section">
+            <p class="pending-label">后续还需上传：</p>
+            <div v-for="typeKey in workflow.pendingTypes.value.filter(t => t !== workflow.currentUploadType.value)" :key="typeKey" class="pending-type-row">
+              <span class="cat-dot" :style="{ background: getCatColor(typeKey) }"></span>
+              <span>{{ getCatLabel(typeKey) }}</span>
+            </div>
+          </div>
+          <div class="upload-actions">
+            <el-button size="small" text type="info" @click="skipUploadType">跳过此类型</el-button>
+            <el-select v-model="reassignType" size="small" placeholder="修改分类" style="width:140px" clearable @change="onReassignType">
+              <el-option v-for="cat in categories" :key="cat.key" :label="cat.label" :value="cat.key" />
+            </el-select>
+          </div>
           <p class="upload-note">请同时选择 .shp 及其相关文件（.shx .dbf .prj）</p>
-        </div>
-        <div class="panel-footer">
-          <el-button size="small" type="danger" style="width:100%" @click="clearAllUploads" :disabled="isUploading">
-            清除所有上传
-          </el-button>
-        </div>
+          <div class="panel-footer">
+            <el-button size="small" type="primary" style="width:100%" @click="finalizeUploadStep" :disabled="isUploading">
+              完成上传
+            </el-button>
+            <el-button size="small" type="danger" style="width:100%;margin-top:4px;margin-left:0" @click="clearAllUploads" :disabled="isUploading">
+              清除所有上传
+            </el-button>
+          </div>
+        </template>
+        <template v-else-if="workflow.state.value === 'ALL_UPLOADED' || workflow.state.value === 'DONE'">
+          <p class="section-desc" v-if="workflow.uploadedCount.value === 0">暂无已上传数据</p>
+          <template v-else>
+            <p class="section-desc">已上传 {{ workflow.uploadedCount.value }} 类数据</p>
+            <div v-for="cat in categories" :key="cat.key" class="category-card" v-show="workflow.uploadedCategories[cat.key]">
+              <div class="cat-header">
+                <span class="cat-dot" :style="{ background: cat.color }"></span>
+                <span class="cat-name">{{ cat.label }}</span>
+                <span v-if="workflow.uploadedCategories[cat.key]" class="cat-counter">{{ workflow.uploadedCategories[cat.key].totalFeatures }} 斑块</span>
+              </div>
+            </div>
+            <div class="upload-actions">
+              <el-button size="small" type="primary" @click="uploadMoreData">继续上传</el-button>
+              <el-button size="small" type="danger" @click="clearAllUploads" :disabled="isUploading">清除全部</el-button>
+            </div>
+          </template>
+        </template>
+        <template v-else>
+          <p class="section-desc">正在分析中，请稍候...</p>
+        </template>
       </div>
     </div>
 
@@ -83,6 +122,29 @@
         <template v-else><span class="panel-title">冲突检测</span><span class="panel-toggle">收起 ▲</span></template>
       </div>
       <div v-if="detectExpanded" class="panel-body">
+        <div v-if="workflow.confirmedAnalysis.value" class="ai-suggestion-box">
+          <p class="ai-suggest-label">AI 建议分析</p>
+          <p class="ai-suggest-desc">{{ workflow.confirmedAnalysis.value.label }}</p>
+          <div class="ai-suggest-actions">
+            <el-button size="small" type="success" style="width:60%" :loading="analysisRunning" @click="runAISuggestedAnalysis">
+              确认执行
+            </el-button>
+            <el-button size="small" text type="info" style="width:40%" @click="workflow.confirmedAnalysis.value = null">
+              自行选择
+            </el-button>
+          </div>
+        </div>
+        <div v-else-if="workflow.state.value === 'ALL_UPLOADED'" class="analysis-choices-box">
+          <p class="ai-suggest-label">可选分析</p>
+          <el-checkbox-group v-model="checkedChoices">
+            <div v-for="c in workflow.suggestAnalysisChoices()" :key="c.label" class="choice-row">
+              <el-checkbox :label="c.label" :value="c.label" size="small" />
+            </div>
+          </el-checkbox-group>
+          <el-button v-if="checkedChoices.length" size="small" type="primary" style="width:100%;margin-top:4px" @click="runSelectedAnalysis">
+            执行选中分析 ({{ checkedChoices.length }})
+          </el-button>
+        </div>
         <div class="form-row">
           <label>源图层 A</label>
           <el-select v-model="manualSource" size="small" placeholder="选择源图层" style="width:100%">
@@ -111,6 +173,25 @@
         <el-button type="warning" size="small" style="width:100%;margin-top:6px;margin-left:0" :loading="complianceRunning" @click="runComplianceCheck">
           一键合规检测
         </el-button>
+      </div>
+    </div>
+
+    <div class="panel export-panel" :class="{ expanded: exportPanelExpanded, dragging: draggingPanel === 'export' }"
+         :style="{ left: panelPositions.export.left + 'px', top: panelPositions.export.top + 'px' }">
+      <div class="panel-header drag-handle" @mousedown="(e) => startDrag(e, 'export')" @click="exportPanelExpanded = !exportPanelExpanded">
+        <template v-if="!exportPanelExpanded"><span class="panel-title">导出历史</span><span class="panel-toggle">展开 ▼</span></template>
+        <template v-else><span class="panel-title">导出历史</span><span class="panel-toggle">收起 ▲</span></template>
+      </div>
+      <div v-if="exportPanelExpanded" class="panel-body">
+        <el-button size="small" text type="info" style="margin-bottom:4px" @click="fetchExportHistory">刷新列表</el-button>
+        <div v-if="exportHistory.length === 0" class="empty-hint">暂无导出记录</div>
+        <template v-else>
+          <div v-for="item in exportHistory" :key="item.date + item.report_name" class="export-history-item">
+            <div class="export-history-date">{{ item.date }}</div>
+            <div class="export-history-name">{{ item.report_name }}</div>
+            <div class="export-history-files">{{ item.file_count }} 个文件</div>
+          </div>
+        </template>
       </div>
     </div>
 
@@ -158,6 +239,9 @@
           <el-button size="small" type="danger" plain style="width:100%;margin-top:6px" @click="clearAnalysisResults">
             清除所有结果
           </el-button>
+          <el-button size="small" type="primary" plain style="width:100%;margin-top:6px;margin-left:0" @click="exportAnalysisReport" :disabled="exportingReport">
+            {{ exportingReport ? '生成报告中...' : '导出报告' }}
+          </el-button>
         </template>
       </div>
     </div>
@@ -196,6 +280,7 @@ import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from
 import maplibregl from "maplibre-gl"
 import "maplibre-gl/dist/maplibre-gl.css"
 import { shpApi, qgisApi, aiApi } from "@/api"
+import { useWorkflowState } from "@/composables/useWorkflowState"
 import { ElMessage, ElMessageBox } from "element-plus"
 
 interface Category {
@@ -250,7 +335,8 @@ const panelPositions = reactive({
   upload: { left: 8, top: 8 },
   layers: { left: 296, top: 8 },
   detect: { left: 776, top: 8 },
-  results: { left: 1260, top: 8 },
+  export: { left: 1060, top: 8 },
+  results: { left: 1320, top: 8 },
 })
 
 // 重置面板位置
@@ -261,7 +347,9 @@ function resetPanelPositions() {
   panelPositions.layers.top = 8
   panelPositions.detect.left = 776
   panelPositions.detect.top = 8
-  panelPositions.results.left = 1260
+  panelPositions.export.left = 1060
+  panelPositions.export.top = 8
+  panelPositions.results.left = 1320
   panelPositions.results.top = 8
   ElMessage.success("面板位置已重置")
 }
@@ -271,6 +359,7 @@ const panelWidths = reactive({
   upload: 280,
   layers: 200,
   detect: 280,
+  export: 250,
   results: 560,
 })
 
@@ -314,6 +403,7 @@ function stopDrag() {
 const uploadExpanded = ref(true)
 const layersExpanded = ref(true)
 const detectExpanded = ref(true)
+const exportPanelExpanded = ref(true)
 const resultsExpanded = ref(true)
 const uploadingCat = ref("")
 const isUploading = computed(() => uploadingCat.value !== "")
@@ -330,6 +420,8 @@ const manualTarget = ref("")
 const manualAlgorithm = ref("intersection")
 const bufferDistance = ref(1000)
 const complianceRunning = ref(false)
+const exportingReport = ref(false)
+const exportHistory = reactive<{ date: string; report_name: string; files: { name: string; size: number }[]; file_count: number }[]>([])
 
 const expandedStats = ref("")
 const areaStats = reactive<Record<string, any>>({})
@@ -361,6 +453,10 @@ const chatInput = ref("")
 const chatMessages = reactive<{ role: string; content: string }[]>([])
 
 const categoryFilePaths: Record<string, string[]> = reactive({})
+
+const workflow = useWorkflowState()
+const reassignType = ref("")
+const checkedChoices = ref<string[]>([])
 
 let map: maplibregl.Map
 let resultPollTimer: number | null = null
@@ -681,11 +777,88 @@ async function handleCategoryUpload(e: Event, category: string) {
     }
 
     await refreshCategoryPaths()
+
+    const uploadedCatKey = workflow.currentUploadType.value
+    if (uploadedCatKey && catObj && layer) {
+      workflow.addUploadedCategory(uploadedCatKey, catObj.label, [{
+        shpName: shpMainFiles[0].name,
+        fileCount: shpFiles.length,
+      }], layer.featureCount)
+    }
   } catch (err: any) {
     ElMessage.error(err?.message || "上传失败")
+    workflow.setError("UPLOAD_FAILED", { category: getCatLabel(category) })
   } finally {
     uploadingCat.value = ""
     input.value = ""
+  }
+}
+
+function skipUploadType() {
+  if (!workflow.currentUploadType.value) return
+  const next = workflow.skipCurrentType()
+  if (next) {
+    ElMessage.info(`已跳过，当前上传类型：${getCatLabel(next)}`)
+  } else {
+    ElMessage.info("所有类型已完成或已跳过")
+    workflow.finalizeUpload()
+  }
+}
+
+function onReassignType(newType: string) {
+  if (!newType || !workflow.currentUploadType.value) return
+  workflow.changeCategory(workflow.currentUploadType.value, newType)
+  ElMessage.info(`已重新指定为：${getCatLabel(newType)}`)
+  reassignType.value = ""
+}
+
+function finalizeUploadStep() {
+  if (isUploading.value) { ElMessage.warning("还有文件正在上传中"); return }
+  const guidanceMsg = workflow.finalizeUpload()
+  chatMessages.push({ role: "system", content: guidanceMsg })
+}
+
+function uploadMoreData() {
+  if (workflow.pendingTypes.value.length > 0) {
+    workflow.transition("WAITING_UPLOAD")
+  } else {
+    workflow.transition("INTENT_PARSING")
+    ElMessage.info("请在聊天栏重新描述您的分析需求")
+  }
+}
+
+async function runAISuggestedAnalysis() {
+  const analysis = workflow.confirmedAnalysis.value
+  if (!analysis || !analysis.sourceKey || !analysis.targetKey) {
+    ElMessage.warning("AI 建议不可用，请手动选择")
+    return
+  }
+
+  const srcKey = availableForAnalysis.value.find(f => f.key.startsWith(analysis.sourceKey!))
+  const tgtKey = availableTargetsForAnalysis.value.find(f => f.key.startsWith(analysis.targetKey!))
+  if (!srcKey) { ElMessage.warning("源图层数据未找到"); return }
+  if (!tgtKey) { ElMessage.warning("目标图层数据未找到"); return }
+
+  manualSource.value = srcKey.key
+  manualTarget.value = tgtKey.key
+  manualAlgorithm.value = analysis.algorithm || "intersection"
+
+  await runManualAnalysis()
+}
+
+async function runSelectedAnalysis() {
+  if (checkedChoices.value.length === 0) return
+  const allChoices = workflow.suggestAnalysisChoices()
+  for (const label of checkedChoices.value) {
+    const choice = allChoices.find(c => c.label === label)
+    if (!choice || !choice.sourceKey || !choice.targetKey) continue
+    const srcKey = availableForAnalysis.value.find(f => f.key.startsWith(choice.sourceKey!))
+    const tgtKey = availableTargetsForAnalysis.value.find(f => f.key.startsWith(choice.targetKey!))
+    if (!srcKey || !tgtKey) continue
+    manualSource.value = srcKey.key
+    manualTarget.value = tgtKey.key
+    manualAlgorithm.value = choice.algorithm || "intersection"
+    await runManualAnalysis()
   }
 }
 
@@ -862,8 +1035,9 @@ async function clearAllUploads() {
     for (const k of Object.keys(categoryFilePaths)) delete categoryFilePaths[k]
     for (const k of Object.keys(categoryCounters)) delete categoryCounters[k]
     for (const k of Object.keys(categoryFiles)) delete categoryFiles[k]
+    workflow.reset()
     ElMessage.success("已清除所有上传内容")
-  } catch { ElMessage.warning("后端清理失败，前端已清理") }
+  } catch { ElMessage.warning("后端清理失败，前端已清理"); workflow.reset() }
 }
 
 async function toggleAreaStats(filename: string) {
@@ -1020,6 +1194,18 @@ async function sendChat() {
   if (!msg) return
   chatInput.value = ""
   chatMessages.push({ role: "user", content: msg })
+
+  if (workflow.state.value === "INTENT_PARSING") {
+    const matchedTypes = workflow.parseIntent(msg)
+    if (matchedTypes.length === 0) {
+      chatMessages.push({ role: "system", content: "未能识别您提到的数据类型，请明确说明要分析的三区三线类型。" })
+      return
+    }
+    const guidanceMsg = workflow.startUploadFlow(matchedTypes)
+    chatMessages.push({ role: "system", content: guidanceMsg })
+    return
+  }
+
   const loadingIdx = chatMessages.length
   chatMessages.push({ role: "assistant", content: "正在分析... (0s)" })
   await nextTick()
@@ -1045,6 +1231,44 @@ async function sendAnalysisSummary() {
   if (!context) { ElMessage.warning("暂无分析结果"); return }
   chatInput.value = "请总结当前的冲突检测结果，指出主要问题和建议"
   await sendChat()
+}
+
+async function exportAnalysisReport() {
+  if (availableResults.length === 0) { ElMessage.warning("暂无分析结果"); return }
+  exportingReport.value = true
+  try {
+    const filenames = availableResults.map(f => f.filename)
+    const reportRes = await qgisApi.generateReport({
+      result_files: filenames,
+      source_categories: workflow.uploadedLabels.value,
+    })
+    const reportJson = reportRes.data.report
+
+    const exportRes = await qgisApi.exportReport({
+      report_name: `${workflow.uploadedLabels.value.join('×') || '面积统计'}_冲突分析`,
+      result_files: filenames,
+      report_json: reportJson,
+    })
+    ElMessage.success(`报告已导出: ${exportRes.data.export_path}`)
+    await fetchExportHistory()
+
+    chatExpanded.value = true
+    chatMessages.push({ role: "system", content: `报告已导出到: ${exportRes.data.files.join(', ')}` })
+  } catch (err: any) {
+    ElMessage.error(err?.response?.data?.detail || "报告生成失败")
+  } finally {
+    exportingReport.value = false
+  }
+}
+
+async function fetchExportHistory() {
+  try {
+    const res = await qgisApi.getExportHistory()
+    exportHistory.splice(0, exportHistory.length)
+    for (const item of res.data.history || []) {
+      exportHistory.push(item)
+    }
+  } catch { }
 }
 
 async function interpretResult(file: AnalysisFile) {
@@ -1118,6 +1342,7 @@ async function interpretResult(file: AnalysisFile) {
 onMounted(async () => {
   initMap()
   await refreshCategoryPaths()
+  fetchExportHistory()
   resultPollTimer = window.setInterval(pollResults, 30000)
   pollResults()
 })
@@ -1291,12 +1516,41 @@ onUnmounted(() => {
   max-height: 600px;
   padding-right: 2px;
 }
+.pending-types-section {
+  margin-top: 8px;
+  padding: 6px 8px;
+  background: #f5f7fa;
+  border-radius: 4px;
+}
+.pending-label { font-size: 11px; color: #909399; margin: 0 0 4px; }
+.pending-type-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #606266; padding: 2px 0; }
+.upload-actions { display: flex; gap: 6px; margin-top: 8px; align-items: center; }
+.current-upload-type { border: 1px solid #409eff; }
 .panel-footer {
   padding: 8px 0 4px;
   border-top: 1px solid #ebeef5;
   margin-top: 8px;
   flex-shrink: 0;
 }
+
+.ai-suggestion-box {
+  padding: 8px;
+  background: #ecf5ff;
+  border: 1px solid #b3d8ff;
+  border-radius: 4px;
+  margin-bottom: 8px;
+}
+.ai-suggest-label { font-size: 11px; color: #409eff; font-weight: 500; margin: 0 0 4px; }
+.ai-suggest-desc { font-size: 13px; color: #303133; margin: 0 0 6px; }
+.ai-suggest-actions { display: flex; gap: 6px; }
+.analysis-choices-box {
+  padding: 8px;
+  background: #f0f9eb;
+  border: 1px solid #c2e7b0;
+  border-radius: 4px;
+  margin-bottom: 8px;
+}
+.choice-row { padding: 2px 0; }
 
 .form-row { margin-bottom: 6px; }
 .form-row label { display: block; font-size: 11px; color: #909399; margin-bottom: 2px; }
@@ -1387,6 +1641,14 @@ onUnmounted(() => {
   min-width: 24px;
   flex-shrink: 0;
 }
+.export-history-item {
+  padding: 4px 0;
+  border-bottom: 1px solid #f0f0f0;
+  font-size: 12px;
+}
+.export-history-date { color: #909399; font-size: 11px; }
+.export-history-name { color: #303133; font-weight: 500; }
+.export-history-files { color: #67c23a; font-size: 11px; }
 .area-stats-panel {
   margin: 4px 0 8px 22px;
   padding: 6px 8px;
