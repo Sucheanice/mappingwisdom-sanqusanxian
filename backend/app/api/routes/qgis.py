@@ -1,0 +1,994 @@
+import os
+import platform
+import subprocess
+import json
+import asyncio
+from pathlib import Path
+from typing import Any, Optional, Dict
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Query, Body
+from pydantic import BaseModel
+import logging
+import httpx
+
+# 配置日志
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+def safe_decode(data: bytes) -> str:
+    """安全解码字节流，先尝试 UTF-8，失败则用 GBK"""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("gbk", errors="replace")
+
+
+def sanitize_str(s: str) -> str:
+    """移除 surrogate 字符，避免 JSON 编码失败"""
+    return s.encode("utf-8", errors="replace").decode("utf-8")
+
+
+router = APIRouter()
+
+
+
+def get_qgis_install_path():
+    """获取QGIS安装路径（跨平台）"""
+    system = platform.system()
+
+    if system == "Windows":
+        # Windows默认路径
+        possible_paths = [
+            r"E:\Program Files\QGIS 3.44.9",
+            r"C:\Program Files\QGIS 3.34.0",
+            r"C:\Program Files\QGIS 3.28.0",
+            r"C:\Program Files (x86)\QGIS 3.34.0",
+            r"C:\OSGeo4W64\apps\qgis"
+        ]
+        for path in possible_paths:
+            if os.path.exists(path):
+                return path
+        return r"C:\Program Files\QGIS 3.34.0"  # 默认值
+
+    elif system == "Linux":
+        # Linux常见路径
+        possible_paths = [
+            "/usr",
+            "/opt/qgis",
+            "/usr/local/qgis",
+            "/home/qgis"
+        ]
+        for path in possible_paths:
+            if os.path.exists(path):
+                return path
+        return "/usr"  # 默认值
+
+    elif system == "Darwin":  # macOS
+        return "/Applications/QGIS.app/Contents/MacOS"
+
+    else:
+        return "/usr"  # 默认值
+
+QGIS_INSTALL_PATH = os.getenv("QGIS_INSTALL_PATH", get_qgis_install_path())
+
+# 空间分析结果输出目录
+OUTPUTS_DIR = Path(os.getenv("OUTPUTS_DIR", "outputs"))
+OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def build_qgis_code():
+    """构建 QGIS 内联处理代码（扁平结构，避免脚本文件 segfault）"""
+    qgis_base = QGIS_INSTALL_PATH.replace("\\", "/")
+    return f'''
+import sys, os, json
+
+qgis_base = r"{qgis_base}"
+python_path = os.path.join(qgis_base, "apps", "qgis-ltr", "python")
+plugins_path = os.path.join(python_path, "plugins")
+sys.path.insert(0, python_path)
+sys.path.insert(0, plugins_path)
+
+from qgis.core import QgsApplication, QgsProcessingContext, QgsProcessingFeedback
+from processing.core.Processing import Processing
+from qgis import processing
+
+qgs = QgsApplication([], False)
+qgs.setPrefixPath(qgis_base, True)
+qgs.initQgis()
+Processing.initialize()
+
+context = QgsProcessingContext()
+feedback = QgsProcessingFeedback()
+
+try:
+    task_params = json.loads(sys.stdin.buffer.read().decode('utf-8'))
+    task_type = task_params.get("task_type", "")
+
+    if task_type == "buffer":
+        # 先投影到 EPSG:3857（米单位），做缓冲，再投影回 EPSG:4326
+        input_layer = task_params.get("input_layer")
+        distance = task_params.get("distance", 100)
+        output_path = task_params.get("output_path")
+        
+        # 投影到 EPSG:3857
+        reprojected = processing.run("native:reprojectlayer", {{
+            'INPUT': input_layer,
+            'TARGET_CRS': 'EPSG:3857',
+            'OUTPUT': 'memory:'
+        }}, context=context, feedback=feedback)
+        
+        # 在 EPSG:3857 上做缓冲（单位是米）
+        buffered = processing.run("native:buffer", {{
+            'INPUT': reprojected['OUTPUT'],
+            'DISTANCE': distance,
+            'SEGMENTS': 10,
+            'OUTPUT': 'memory:'
+        }}, context=context, feedback=feedback)
+        
+        # 投影回 EPSG:4326
+        result = processing.run("native:reprojectlayer", {{
+            'INPUT': buffered['OUTPUT'],
+            'TARGET_CRS': 'EPSG:4326',
+            'OUTPUT': output_path
+        }}, context=context, feedback=feedback)
+    elif task_type == "clip":
+        result = processing.run("native:clip", {{
+            'INPUT': task_params.get("input_layer"),
+            'OVERLAY': task_params.get("overlay_layer"),
+            'OUTPUT': task_params.get("output_path")
+        }}, context=context, feedback=feedback)
+    elif task_type == "intersection":
+        result = processing.run("native:intersection", {{
+            'INPUT': task_params.get("input_layer"),
+            'OVERLAY': task_params.get("overlay_layer"),
+            'OUTPUT': task_params.get("output_path")
+        }}, context=context, feedback=feedback)
+    elif task_type == "union":
+        result = processing.run("native:union", {{
+            'INPUT': task_params.get("input_layer"),
+            'OVERLAY': task_params.get("overlay_layer"),
+            'OUTPUT': task_params.get("output_path")
+        }}, context=context, feedback=feedback)
+    elif task_type == "dissolve":
+        result = processing.run("native:dissolve", {{
+            'INPUT': task_params.get("input_layer"),
+            'FIELD': task_params.get("field"),
+            'OUTPUT': task_params.get("output_path")
+        }}, context=context, feedback=feedback)
+    elif task_type == "buffer_intersection":
+        # 双图层缓冲分析：先 buffer，再与目标图层求交
+        input_layer = task_params.get("input_layer")
+        overlay_layer = task_params.get("overlay_layer")
+        distance = task_params.get("distance", 100)
+        output_path = task_params.get("output_path")
+
+        # 投影到 EPSG:3857（米单位）
+        reprojected_input = processing.run("native:reprojectlayer", {{
+            'INPUT': input_layer,
+            'TARGET_CRS': 'EPSG:3857',
+            'OUTPUT': 'memory:'
+        }}, context=context, feedback=feedback)
+
+        reprojected_overlay = processing.run("native:reprojectlayer", {{
+            'INPUT': overlay_layer,
+            'TARGET_CRS': 'EPSG:3857',
+            'OUTPUT': 'memory:'
+        }}, context=context, feedback=feedback)
+
+        # 在 EPSG:3857 上做缓冲
+        buffered = processing.run("native:buffer", {{
+            'INPUT': reprojected_input['OUTPUT'],
+            'DISTANCE': distance,
+            'SEGMENTS': 10,
+            'OUTPUT': 'memory:'
+        }}, context=context, feedback=feedback)
+
+        # 与目标图层求交
+        intersected = processing.run("native:intersection", {{
+            'INPUT': buffered['OUTPUT'],
+            'OVERLAY': reprojected_overlay['OUTPUT'],
+            'OUTPUT': 'memory:'
+        }}, context=context, feedback=feedback)
+
+        # 投影回 EPSG:4326
+        result = processing.run("native:reprojectlayer", {{
+            'INPUT': intersected['OUTPUT'],
+            'TARGET_CRS': 'EPSG:4326',
+            'OUTPUT': output_path
+        }}, context=context, feedback=feedback)
+    elif task_type == "spatial_join":
+        pred_map = {{'intersects': 0, 'contains': 1, 'equals': 2, 'touches': 3, 'overlaps': 4, 'within': 5, 'crosses': 6}}
+        pred_val = pred_map.get(task_params.get("predicate", "intersects"), 0)
+        result = processing.run("native:joinattributesbylocation", {{
+            'INPUT': task_params.get("input_layer"),
+            'JOIN': task_params.get("overlay_layer"),  # 与前端参数名一致
+            'PREDICATE': [pred_val],
+            'OUTPUT': task_params.get("output_path")
+        }}, context=context, feedback=feedback)
+    else:
+        raise ValueError(f"Unsupported task type: {{task_type}}")
+
+    print(json.dumps({{"success": True, "result": result, "message": "OK"}}))
+except Exception as e:
+    print(json.dumps({{"success": False, "error": str(e), "message": "FAILED"}}))
+finally:
+    QgsApplication.exitQgis()
+'''
+
+
+class QgisRunRequest(BaseModel):
+    """QGIS 运行请求模型"""
+    task_type: str  # 任务类型: buffer, clip, intersection, union, dissolve, spatial_join 等
+    parameters: Dict[str, Any]  # 任务参数
+    input_layers: Optional[list[str]] = None  # 输入图层文件路径
+    output_path: Optional[str] = None  # 输出文件路径
+    callback_url: Optional[str] = None  # 回调URL，用于异步处理完成后的通知
+
+
+class QgisRunResponse(BaseModel):
+    """QGIS 运行响应模型"""
+    task_id: str
+    status: str  # pending, running, completed, failed
+    message: str
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+# 任务状态存储（内存中，生产环境建议使用 Redis 或数据库）
+task_status = {}
+
+
+def get_qgis_python():
+    """获取 QGIS 自带的 Python 解释器路径"""
+    candidates = [
+        Path(QGIS_INSTALL_PATH) / "apps" / "Python312" / "python.exe",
+        Path(QGIS_INSTALL_PATH) / "bin" / "python.exe",
+        Path(QGIS_INSTALL_PATH) / "apps" / "Python39" / "python.exe",
+    ]
+    for p in candidates:
+        if p.exists():
+            return str(p)
+    return str(candidates[0])
+
+
+def get_qgis_env():
+    """获取 QGIS 子进程所需的环境变量"""
+    env = os.environ.copy()
+    path_sep = ";" if platform.system() == "Windows" else ":"
+    qgis_bin_path = str(Path(QGIS_INSTALL_PATH) / "bin")
+    qgis_python_path = f"{QGIS_INSTALL_PATH}/apps/qgis-ltr/python"
+    env['PATH'] = f"{qgis_bin_path}{path_sep}{env.get('PATH', '')}"
+    env['PYTHONPATH'] = f"{qgis_python_path}{path_sep}{env.get('PYTHONPATH', '')}"
+    return env
+
+
+async def _execute_qgis(task_params: Dict[str, Any]) -> Dict[str, Any]:
+    """通过 stdin 传参，-c 内联代码执行 QGIS 处理"""
+    qgis_python = get_qgis_python()
+    code = build_qgis_code()
+    task_params_json = json.dumps(task_params, ensure_ascii=False)
+
+    env = get_qgis_env()
+
+    process = await asyncio.create_subprocess_exec(
+        qgis_python, "-c", code,
+        env=env,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE
+    )
+
+    stdout, stderr = await process.communicate(input=task_params_json.encode('utf-8'))
+
+    stdout_str = safe_decode(stdout).strip()
+    stderr_str = safe_decode(stderr).strip()
+
+    if stderr_str:
+        logger.warning(f"QGIS stderr: {sanitize_str(stderr_str)}")
+
+    try:
+        result = json.loads(stdout_str)
+    except json.JSONDecodeError:
+        return {
+            "success": False,
+            "error": sanitize_str(f"无法解析 QGIS 输出 (code={process.returncode}): {stdout_str[:500]}"),
+            "message": "解析失败"
+        }
+
+    if not result.get("success"):
+        result["error"] = sanitize_str(result.get("error", ""))
+        result["message"] = sanitize_str(f"QGIS处理失败: {result.get('error', '未知错误')}")
+
+    return result
+
+
+async def run_qgis_task(task_id: str, task_params: Dict[str, Any]):
+    """异步执行 QGIS 任务"""
+    try:
+        task_status[task_id] = {
+            "status": "running",
+            "message": "正在执行空间分析...",
+            "start_time": asyncio.get_event_loop().time()
+        }
+
+        result = await _execute_qgis(task_params)
+
+        if result.get("success"):
+            task_status[task_id] = {
+                "status": "completed",
+                "message": "空间分析完成",
+                "result": result.get("result"),
+                "end_time": asyncio.get_event_loop().time()
+            }
+        else:
+            task_status[task_id] = {
+                "status": "failed",
+                "error": result.get("error", "未知错误"),
+                "end_time": asyncio.get_event_loop().time()
+            }
+
+        callback_url = task_params.get("callback_url")
+        if callback_url:
+            await send_callback_notification(callback_url, task_id, task_status[task_id])
+
+    except Exception as e:
+        logger.error(f"QGIS 任务执行失败: {str(e)}")
+        task_status[task_id] = {
+            "status": "failed",
+            "error": f"任务执行异常: {str(e)}",
+            "end_time": asyncio.get_event_loop().time()
+        }
+
+
+async def send_callback_notification(callback_url: str, task_id: str, task_result: Dict[str, Any]):
+    """发送回调通知"""
+    try:
+        async with httpx.AsyncClient() as client:
+            payload = {
+                "task_id": task_id,
+                "status": task_result["status"],
+                "message": task_result["message"],
+                "result": task_result.get("result"),
+                "error": task_result.get("error")
+            }
+            await client.post(callback_url, json=payload, timeout=30.0)
+    except Exception as e:
+        logger.error(f"发送回调通知失败: {str(e)}")
+
+
+@router.post("/run", response_model=QgisRunResponse)
+async def run_qgis_analysis(
+    request: QgisRunRequest,
+    background_tasks: BackgroundTasks
+):
+    """执行 QGIS 空间分析任务"""
+    try:
+        # 生成任务ID
+        import uuid
+        task_id = str(uuid.uuid4())
+
+        # 构建任务参数
+        task_params = {
+            "task_type": request.task_type,
+            **request.parameters
+        }
+
+        if request.input_layers:
+            task_params["input_layers"] = request.input_layers
+        if request.output_path:
+            task_params["output_path"] = request.output_path
+        if request.callback_url:
+            task_params["callback_url"] = request.callback_url
+
+        # 初始化任务状态
+        task_status[task_id] = {
+            "status": "pending",
+            "message": "任务已提交，等待执行...",
+            "task_params": task_params
+        }
+
+        # 添加后台任务
+        background_tasks.add_task(run_qgis_task, task_id, task_params)
+
+        return QgisRunResponse(
+            task_id=task_id,
+            status="pending",
+            message="任务已提交，正在排队执行..."
+        )
+
+    except Exception as e:
+        logger.error(f"创建 QGIS 任务失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"任务创建失败: {str(e)}")
+
+
+@router.get("/status/{task_id}")
+async def get_task_status(task_id: str):
+    """获取任务执行状态"""
+    if task_id not in task_status:
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+    status = task_status[task_id]
+    return {
+        "task_id": task_id,
+        "status": status["status"],
+        "message": status["message"],
+        "result": status.get("result"),
+        "error": status.get("error"),
+        "start_time": status.get("start_time"),
+        "end_time": status.get("end_time")
+    }
+
+
+@router.get("/algorithms")
+async def list_available_algorithms():
+    """列出可用的 QGIS 处理算法"""
+    # 这里返回一些常用的空间分析算法
+    algorithms = {
+        "buffer": {
+            "name": "缓冲区分析",
+            "description": "为几何要素创建缓冲区（单图层）",
+            "parameters": {
+                "input_layer": "输入图层路径",
+                "distance": "缓冲距离(米)",
+                "output_path": "输出路径"
+            }
+        },
+        "buffer_intersection": {
+            "name": "缓冲叠加分析",
+            "description": "对源图层做缓冲区后与目标图层求交（双图层）",
+            "parameters": {
+                "input_layer": "源图层路径（将进行缓冲）",
+                "overlay_layer": "目标图层路径（与缓冲区求交）",
+                "distance": "缓冲距离(米)",
+                "output_path": "输出路径"
+            }
+        },
+        "clip": {
+            "name": "裁剪分析",
+            "description": "使用一个图层裁剪另一个图层",
+            "parameters": {
+                "input_layer": "输入图层路径",
+                "overlay_layer": "覆盖图层路径",
+                "output_path": "输出路径"
+            }
+        },
+        "intersection": {
+            "name": "相交分析",
+            "description": "计算两个图层的相交部分",
+            "parameters": {
+                "input_layer": "输入图层路径",
+                "overlay_layer": "覆盖图层路径",
+                "output_path": "输出路径"
+            }
+        },
+        "union": {
+            "name": "合并分析",
+            "description": "合并两个图层",
+            "parameters": {
+                "input_layer": "输入图层路径",
+                "overlay_layer": "覆盖图层路径",
+                "output_path": "输出路径"
+            }
+        },
+        "dissolve": {
+            "name": "融合分析",
+            "description": "根据字段融合要素",
+            "parameters": {
+                "input_layer": "输入图层路径",
+                "field": "融合字段",
+                "output_path": "输出路径"
+            }
+        },
+        "spatial_join": {
+            "name": "空间连接",
+            "description": "根据空间关系连接属性",
+            "parameters": {
+                "input_layer": "输入图层路径",
+                "join_layer": "连接图层路径",
+                "predicate": "空间谓词(intersects, contains, within等)",
+                "output_path": "输出路径"
+            }
+        }
+    }
+
+    return {
+        "algorithms": algorithms,
+        "total_count": len(algorithms)
+    }
+
+
+@router.post("/run-sync")
+async def run_qgis_analysis_sync(request: QgisRunRequest):
+    """同步执行 QGIS 空间分析任务（适用于简单任务）"""
+    try:
+        # 对于简单的同步任务，直接调用
+        task_params = {
+            "task_type": request.task_type,
+            **request.parameters
+        }
+
+        if request.input_layers:
+            task_params["input_layers"] = request.input_layers
+        if request.output_path:
+            task_params["output_path"] = request.output_path
+        if "output_path" not in task_params:
+            from datetime import datetime
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            task_params["output_path"] = str(OUTPUTS_DIR / f"{request.task_type}_{ts}.shp")
+
+        result = await _execute_qgis(task_params)
+
+        if result.get("success"):
+            return {
+                "success": True,
+                "result": result.get("result"),
+                "message": "空间分析完成"
+            }
+        else:
+            raise HTTPException(
+                status_code=500,
+                detail=result.get("message", "处理失败")
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"QGIS 同步任务执行失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"任务执行异常: {str(e)}")
+
+
+# ============================================================================
+# 空间分析结果文件管理
+# ============================================================================
+
+class AnalysisResult(BaseModel):
+    filename: str
+    size: int
+    modified_time: str
+    layer_type: str = "analysis_result"
+
+# 配置结果保留策略
+MAX_RESULTS = 20  # 最多保留 20 个结果
+MAX_AGE_DAYS = 7  # 超过 7 天的结果将被删除
+
+@router.get("/results", response_model=list[AnalysisResult])
+async def list_analysis_results():
+    """获取空间分析结果文件列表，并自动清理过期文件"""
+    try:
+        # 每次获取列表时自动清理
+        await cleanup_old_results()
+
+        results = []
+        if OUTPUTS_DIR.exists():
+            for file_path in OUTPUTS_DIR.iterdir():
+                if file_path.is_file() and file_path.suffix.lower() in ['.shp', '.geojson', '.json']:
+                    stat = file_path.stat()
+                    results.append(AnalysisResult(
+                        filename=file_path.name,
+                        size=stat.st_size,
+                        modified_time=str(stat.st_mtime),
+                        layer_type="analysis_result"
+                    ))
+
+        # 按修改时间倒序排序
+        results.sort(key=lambda x: x.modified_time, reverse=True)
+        return results
+    except Exception as e:
+        logger.error(f"获取分析结果列表失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"获取结果列表失败: {str(e)}")
+
+
+async def cleanup_old_results():
+    """清理过期的分析结果文件"""
+    import time
+    if not OUTPUTS_DIR.exists():
+        return
+
+    # 获取所有结果文件
+    files = []
+    for f in OUTPUTS_DIR.iterdir():
+        if f.is_file() and f.suffix.lower() in ['.shp', '.geojson', '.json']:
+            stat = f.stat()
+            files.append((f, stat.st_mtime))
+
+    # 按修改时间倒序排序
+    files.sort(key=lambda x: x[1], reverse=True)
+
+    # 超过最大数量限制的旧文件
+    files_to_delete = files[MAX_RESULTS:]
+
+    # 超过 7 天的文件
+    current_time = time.time()
+    max_age_seconds = MAX_AGE_DAYS * 24 * 60 * 60
+    old_files = [f for f, mtime in files if current_time - mtime > max_age_seconds]
+    files_to_delete.extend(old_files)
+
+    # 去重
+    files_to_delete = list(set(files_to_delete))
+
+    # 删除文件
+    for f in files_to_delete:
+        try:
+            f.unlink()
+            logger.info(f"已清理过期结果文件: {f.name}")
+        except Exception as e:
+            logger.warning(f"清理文件失败 {f.name}: {e}")
+
+@router.get("/results/{filename}")
+async def get_analysis_result_geojson(filename: str):
+    """获取空间分析结果文件的GeoJSON数据"""
+    try:
+        if not filename.endswith(('.shp', '.geojson', '.json')):
+            raise HTTPException(status_code=400, detail="不支持的文件类型")
+
+        file_path = OUTPUTS_DIR / filename
+
+        if not file_path.exists():
+            raise HTTPException(status_code=404, detail="结果文件不存在")
+
+        # 如果是GeoJSON或JSON文件，直接返回
+        if filename.endswith(('.geojson', '.json')):
+            import aiofiles
+            async with aiofiles.open(file_path, 'r', encoding='utf-8') as f:
+                content = await f.read()
+                return json.loads(content)
+
+        # 如果是SHP文件，转换为GeoJSON
+        elif filename.endswith('.shp'):
+            try:
+                import geopandas as gpd
+                gdf = gpd.read_file(file_path)
+
+                # 如果坐标系不是WGS84，尝试转换
+                if gdf.crs and gdf.crs != 'EPSG:4326':
+                    try:
+                        gdf = gdf.to_crs('EPSG:4326')
+                    except Exception as crs_error:
+                        logger.warning(f"坐标系转换失败: {crs_error}")
+
+                geojson = gdf.__geo_interface__
+                return geojson
+
+            except Exception as shp_error:
+                logger.error(f"SHP文件读取失败: {shp_error}")
+                raise HTTPException(status_code=500, detail=f"无法读取SHP文件: {str(shp_error)}")
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"获取分析结果失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"获取结果失败: {str(e)}")
+
+@router.delete("/results")
+async def clear_analysis_results():
+    """清理所有空间分析结果文件"""
+    try:
+        deleted_files = []
+        if OUTPUTS_DIR.exists():
+            for file_path in OUTPUTS_DIR.iterdir():
+                if file_path.is_file():
+                    file_path.unlink()
+                    deleted_files.append(file_path.name)
+
+        logger.info(f"清理了 {len(deleted_files)} 个分析结果文件")
+        return {
+            "success": True,
+            "message": f"成功清理 {len(deleted_files)} 个结果文件",
+            "deleted_files": deleted_files
+        }
+    except Exception as e:
+        logger.error(f"清理分析结果失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"清理失败: {str(e)}")
+
+
+# ============================================================================
+# 面积统计
+# ============================================================================
+
+from pyproj import Geod
+
+GEOD_WGS84 = Geod(ellps="WGS84")
+
+def calculate_geodesic_area_sqkm(geojson: dict) -> dict:
+    features = geojson.get("features", [])
+    if not features:
+        return {"total_area_sqkm": 0, "feature_count": 0, "per_feature": []}
+
+    per_feature = []
+    total_area = 0.0
+    polygon_count = 0
+
+    for i, feature in enumerate(features):
+        geom = feature.get("geometry")
+        if not geom:
+            continue
+        geom_type = geom.get("type", "")
+        coords = geom.get("coordinates")
+
+        if geom_type == "Polygon":
+            area_m2 = _polygon_area(coords)
+            total_area += area_m2
+            polygon_count += 1
+            per_feature.append({
+                "index": i,
+                "area_sqkm": round(area_m2 / 1e6, 6),
+                "area_hectare": round(area_m2 / 1e4, 4),
+                "area_mu": round(area_m2 * 0.0015, 2),
+            })
+        elif geom_type == "MultiPolygon":
+            poly_areas = []
+            for poly_coords in coords:
+                area_m2 = _polygon_area(poly_coords)
+                total_area += area_m2
+                poly_areas.append(area_m2)
+                polygon_count += 1
+            feature_area = sum(poly_areas)
+            per_feature.append({
+                "index": i,
+                "area_sqkm": round(feature_area / 1e6, 6),
+                "area_hectare": round(feature_area / 1e4, 4),
+                "area_mu": round(feature_area * 0.0015, 2),
+            })
+
+    return {
+        "total_area_sqkm": round(total_area / 1e6, 6),
+        "total_area_hectare": round(total_area / 1e4, 4),
+        "total_area_mu": round(total_area * 0.0015, 2),
+        "feature_count": len(features),
+        "polygon_count": polygon_count,
+        "per_feature": per_feature,
+    }
+
+
+def _polygon_area(coords: list) -> float:
+    if not coords or not coords[0]:
+        return 0.0
+    ring = coords[0]
+    if len(ring) < 3:
+        return 0.0
+    lons = [p[0] for p in ring]
+    lats = [p[1] for p in ring]
+    try:
+        area, _ = GEOD_WGS84.polygon_area_perimeter(lons, lats)
+        return abs(area)
+    except Exception:
+        return 0.0
+
+
+class AreaStatsRequest(BaseModel):
+    filename: str
+
+
+@router.get("/results/{filename}/area-stats")
+async def get_area_statistics(filename: str):
+    """获取分析结果的面积统计信息"""
+    import geopandas as gpd
+
+    try:
+        file_path = OUTPUTS_DIR / filename
+        if not file_path.exists():
+            raise HTTPException(status_code=404, detail="结果文件不存在")
+
+        if filename.endswith('.geojson') or filename.endswith('.json'):
+            import json
+            with open(file_path, 'r', encoding='utf-8') as f:
+                geojson = json.load(f)
+        elif filename.endswith('.shp'):
+            gdf = gpd.read_file(file_path)
+            if gdf.crs and gdf.crs != 'EPSG:4326':
+                gdf = gdf.to_crs('EPSG:4326')
+            geojson = gdf.__geo_interface__
+        else:
+            raise HTTPException(status_code=400, detail="不支持的文件格式")
+
+        stats = calculate_geodesic_area_sqkm(geojson)
+
+        return {
+            "success": True,
+            "filename": filename,
+            "statistics": stats,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"面积统计失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"面积统计失败: {str(e)}")
+
+
+# ============================================================================
+# 合规规则引擎
+# ============================================================================
+
+COMPLIANCE_RULES = [
+    {"source": "urban_boundary", "target": "farmland_redline",
+     "name": "城镇开发边界-永久基本农田红线", "description": "城镇开发边界不得侵占永久基本农田"},
+    {"source": "urban_boundary", "target": "ecological_redline",
+     "name": "城镇开发边界-生态保护红线", "description": "城镇开发边界不得侵占生态保护红线"},
+    {"source": "urban_space", "target": "farmland_redline",
+     "name": "城镇空间-永久基本农田红线", "description": "城镇空间不得侵占永久基本农田"},
+    {"source": "urban_space", "target": "ecological_redline",
+     "name": "城镇空间-生态保护红线", "description": "城镇空间不得侵占生态保护红线"},
+    {"source": "urban_space", "target": "ecological_space",
+     "name": "城镇空间-生态空间", "description": "城镇空间不得侵占生态空间"},
+    {"source": "agricultural_space", "target": "ecological_redline",
+     "name": "农业空间-生态保护红线", "description": "农业空间不得侵占生态保护红线"},
+]
+
+
+class ComplianceCheckRequest(BaseModel):
+    category_a: str
+    category_b: str
+
+
+@router.post("/compliance-check")
+async def run_compliance_check():
+    """运行全部合规检测规则，返回冲突报告"""
+    from .shp import SPACE_MAPPING, get_category_dir
+
+    try:
+        available_categories = {}
+        for key, dir_path in SPACE_MAPPING.items():
+            if dir_path.exists():
+                shp_files = list(dir_path.glob("*.shp"))
+                if shp_files:
+                    available_categories[key] = str(shp_files[0].resolve())
+
+        results = []
+        conflicts_found = 0
+
+        for rule in COMPLIANCE_RULES:
+            source = rule["source"]
+            target = rule["target"]
+
+            if source not in available_categories or target not in available_categories:
+                results.append({
+                    "rule": rule["name"],
+                    "source": source,
+                    "target": target,
+                    "status": "skipped",
+                    "reason": f"缺少数据: {source if source not in available_categories else ''}{'和' if source not in available_categories and target not in available_categories else ''}{target if target not in available_categories else ''} 分类无SHP文件",
+                    "conflict_area_sqkm": 0,
+                    "conflict_count": 0,
+                })
+                continue
+
+            path_a = available_categories[source]
+            path_b = available_categories[target]
+
+            from datetime import datetime
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            output_path = str(OUTPUTS_DIR / f"compliance_{source}_{target}_{ts}.shp")
+
+            task_params = {
+                "task_type": "intersection",
+                "input_layer": path_a,
+                "overlay_layer": path_b,
+                "output_path": output_path,
+            }
+
+            qgis_result = await _execute_qgis(task_params)
+
+            if not qgis_result.get("success"):
+                results.append({
+                    "rule": rule["name"],
+                    "source": source,
+                    "target": target,
+                    "status": "error",
+                    "reason": qgis_result.get("error", "分析执行失败"),
+                    "conflict_area_sqkm": 0,
+                    "conflict_count": 0,
+                })
+                continue
+
+            import geopandas as gpd
+            output_path_shp = Path(output_path)
+            conflict_count = 0
+            conflict_area = 0.0
+
+            try:
+                if output_path_shp.exists():
+                    gdf = gpd.read_file(output_path_shp)
+                    conflict_count = len(gdf)
+                    if conflict_count > 0:
+                        if gdf.crs and gdf.crs != 'EPSG:4326':
+                            gdf = gdf.to_crs('EPSG:4326')
+                        geojson = gdf.__geo_interface__
+                        stats = calculate_geodesic_area_sqkm(geojson)
+                        conflict_area = stats["total_area_sqkm"]
+            except Exception as e:
+                logger.warning(f"读取合规检测结果失败 {rule['name']}: {e}")
+
+            status = "conflict" if conflict_count > 0 else "ok"
+            if status == "conflict":
+                conflicts_found += 1
+
+            results.append({
+                "rule": rule["name"],
+                "source": source,
+                "target": target,
+                "status": status,
+                "description": rule["description"],
+                "conflict_count": conflict_count,
+                "conflict_area_sqkm": round(conflict_area, 6),
+                "conflict_area_hectare": round(conflict_area * 100, 4),
+                "conflict_area_mu": round(conflict_area * 1500, 2),
+            })
+
+        return {
+            "success": True,
+            "total_rules": len(COMPLIANCE_RULES),
+            "rules_executed": len([r for r in results if r["status"] != "skipped"]),
+            "conflicts_found": conflicts_found,
+            "results": results,
+        }
+
+    except Exception as e:
+        logger.error(f"合规检测失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"合规检测失败: {str(e)}")
+
+
+# ============================================================================
+# 结果导出
+# ============================================================================
+
+@router.get("/results/{filename}/download")
+async def download_result_file(filename: str):
+    """下载分析结果文件（SHP/GeoJSON）"""
+    from fastapi.responses import FileResponse
+
+    file_path = OUTPUTS_DIR / filename
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="结果文件不存在")
+
+    try:
+        if filename.endswith('.geojson') or filename.endswith('.json'):
+            media_type = 'application/geo+json'
+        else:
+            media_type = 'application/octet-stream'
+
+        return FileResponse(
+            path=str(file_path),
+            filename=filename,
+            media_type=media_type,
+        )
+    except Exception as e:
+        logger.error(f"下载结果文件失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"下载失败: {str(e)}")
+
+
+@router.get("/results/{filename}/export-geojson")
+async def export_result_as_geojson(filename: str):
+    """将分析结果导出为 GeoJSON 格式下载"""
+    from fastapi.responses import Response
+
+    try:
+        file_path = OUTPUTS_DIR / filename
+        if not file_path.exists():
+            raise HTTPException(status_code=404, detail="结果文件不存在")
+
+        if filename.endswith('.geojson') or filename.endswith('.json'):
+            import json
+            with open(file_path, 'r', encoding='utf-8') as f:
+                content = f.read()
+            geojson_name = filename
+        elif filename.endswith('.shp'):
+            import geopandas as gpd
+            gdf = gpd.read_file(file_path)
+            if gdf.crs and gdf.crs != 'EPSG:4326':
+                gdf = gdf.to_crs('EPSG:4326')
+            import json
+            content = json.dumps(gdf.__geo_interface__, ensure_ascii=False, default=str)
+            geojson_name = filename.replace('.shp', '.geojson')
+        else:
+            raise HTTPException(status_code=400, detail="不支持的文件格式")
+
+        return Response(
+            content=content,
+            media_type='application/geo+json',
+            headers={"Content-Disposition": f'attachment; filename="{geojson_name}"'},
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"导出GeoJSON失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"导出失败: {str(e)}")

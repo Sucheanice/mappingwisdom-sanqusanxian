@@ -1,0 +1,209 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Map Agent API v2",
+    "version": "2.0.0",
+    "description": "地图工具Agent API，支持标记点管理、距离/面积测量、地图图层切换"
+  },
+  "servers": [
+    { "url": "http://localhost:8000/api/v1/agent/map/v2" }
+  ],
+  "paths": {
+    "/get_map_state": {
+      "get": {
+        "summary": "获取当前地图状态",
+        "operationId": "get_map_state_v2",
+        "parameters": [
+          { "name": "include_persistent", "in": "query", "schema": { "type": "boolean", "default": true } },
+          { "name": "include_temporary", "in": "query", "schema": { "type": "boolean", "default": true } }
+        ],
+        "security": [{ "ApiKeyAuth": [] }]
+      }
+    },
+    "/search_and_locate": {
+      "post": {
+        "summary": "搜索位置并在地图上标记",
+        "operationId": "search_and_locate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                  "query": { "type": "string", "description": "搜索关键词" },
+                  "zoom": { "type": "integer", "default": 15 },
+                  "add_marker": { "type": "boolean", "default": true }
+                }
+              }
+            }
+          }
+        },
+        "security": [{ "ApiKeyAuth": [] }]
+      }
+    },
+    "/add_map_marker": {
+      "post": {
+        "summary": "添加地图标记点",
+        "operationId": "add_map_marker",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["name", "longitude", "latitude"],
+                "properties": {
+                  "name": { "type": "string" },
+                  "longitude": { "type": "number" },
+                  "latitude": { "type": "number" },
+                  "description": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "security": [{ "ApiKeyAuth": [] }]
+      }
+    },
+    "/switch_map_layer": {
+      "post": {
+        "summary": "切换地图图层",
+        "operationId": "switch_map_layer",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["layer_type"],
+                "properties": {
+                  "layer_type": { "type": "string", "enum": ["osm", "satellite", "terrain"] }
+                }
+              }
+            }
+          }
+        },
+        "security": [{ "ApiKeyAuth": [] }]
+      }
+    },
+    "/measure_distance": {
+      "post": {
+        "summary": "测量两个位置之间的距离",
+        "operationId": "measure_distance_v2",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "marker1_name": { "type": "string" },
+                  "marker2_name": { "type": "string" },
+                  "marker1_id": { "type": "string" },
+                  "marker2_id": { "type": "string" },
+                  "point1": { "type": "array", "items": { "type": "number" } },
+                  "point2": { "type": "array", "items": { "type": "number" } },
+                  "unit": { "type": "string", "default": "km" }
+                }
+              }
+            }
+          }
+        },
+        "security": [{ "ApiKeyAuth": [] }]
+      }
+    },
+    "/measure_area": {
+      "post": {
+        "summary": "测量多边形区域的面积",
+        "operationId": "measure_area_v2",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "drawing_id": { "type": "string" },
+                  "coordinates": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                  "unit": { "type": "string", "default": "km²" }
+                }
+              }
+            }
+          }
+        },
+        "security": [{ "ApiKeyAuth": [] }]
+      }
+    },
+    "/add_map_drawing": {
+      "post": {
+        "summary": "在地图上绘制图形",
+        "operationId": "add_map_drawing_v2",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["drawing_type", "coordinates"],
+                "properties": {
+                  "drawing_type": { "type": "string", "enum": ["point", "line", "polygon", "circle"] },
+                  "coordinates": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                  "drawing_id": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "security": [{ "ApiKeyAuth": [] }]
+      }
+    },
+    "/remove_map_drawing": {
+      "post": {
+        "summary": "删除指定的绘制图形",
+        "operationId": "remove_map_drawing_v2",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["drawing_id"],
+                "properties": { "drawing_id": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "security": [{ "ApiKeyAuth": [] }]
+      }
+    },
+    "/remove_map_measurement": {
+      "post": {
+        "summary": "删除指定的测量结果",
+        "operationId": "remove_map_measurement_v2",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["measurement_id"],
+                "properties": { "measurement_id": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "security": [{ "ApiKeyAuth": [] }]
+      }
+    },
+    "/clear_map_all": {
+      "post": {
+        "summary": "清除地图上的所有内容",
+        "operationId": "clear_map_all_v2",
+        "security": [{ "ApiKeyAuth": [] }]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "ApiKeyAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key"
+      }
+    }
+  }
+}

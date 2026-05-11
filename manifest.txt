@@ -1,0 +1,34 @@
+MappingWisdom 源码包清单
+版本: v1.0.0
+创建时间: 2026年01月10日 16:03:57
+
+项目结构:
+├── backend/                 # 后端源码
+│   ├── app/                # FastAPI应用
+│   ├── pyproject.toml      # Python依赖配置
+│   ├── uv.lock            # 依赖锁定文件
+│   └── scripts/           # 后端脚本
+├── frontend/               # 前端源码
+│   ├── src/               # React源码
+│   ├── public/            # 静态资源
+│   └── package.json       # Node依赖配置
+├── scripts/               # 项目脚本
+├── docker-compose.yml     # Docker配置
+├── .env.template          # 环境变量模板
+├── install.sh            # 依赖安装脚本
+├── start.sh              # 启动脚本
+├── dev.sh                # 开发环境脚本
+├── check-qgis.sh         # QGIS检查脚本
+└── SOURCE-DEPLOYMENT.md  # 部署指南
+
+系统要求:
+- Python 3.10+
+- Node.js 18+
+- QGIS 3.28+
+- 4GB+ RAM
+
+快速启动:
+1. ./check-qgis.sh     # 检查环境
+2. ./install.sh        # 安装依赖
+3. cp .env.template .env && 编辑配置
+4. ./dev.sh           # 启动开发环境

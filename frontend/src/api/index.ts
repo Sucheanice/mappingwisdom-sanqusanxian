@@ -1,0 +1,107 @@
+import axios from "axios"
+
+const api = axios.create({ baseURL: "/api" })
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    console.error("API Error:", error?.response?.data?.detail || error.message)
+    return Promise.reject(error)
+  }
+)
+
+export interface ShpFileDetail {
+  filename: string
+  name: string
+  related_files: string[]
+  file_path: string
+  file_size: number
+}
+
+export const shpApi = {
+  listFiles(category = "") {
+    return api.get("/v1/shp/list", { params: { category } })
+  },
+  uploadMultiple(formData: FormData) {
+    return api.post("/v1/shp/upload-multiple", formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+    })
+  },
+  getGeoJson(filename: string, category = "") {
+    return api.get("/v1/shp", { params: { filename, category } })
+  },
+  listComplete(category = "") {
+    return api.get("/v1/shp/list-complete", { params: { category } })
+  },
+  deleteFile(filename: string, category = "") {
+    return api.delete(`/v1/shp/delete/${filename}`, { params: { category } })
+  },
+  clearAll() {
+    return api.delete("/v1/shp/clear-all-uploads")
+  },
+  queryFields(filename: string, fieldName: string, fieldValue?: string, category = "") {
+    return api.get("/v1/shp/query", {
+      params: { filename, field_name: fieldName, field_value: fieldValue, category },
+    })
+  },
+  fieldValues(filename: string, fieldName: string, category = "") {
+    return api.get("/v1/shp/field-values", {
+      params: { filename, field_name: fieldName, category },
+    })
+  },
+  resolvePair(spaceA: string, spaceB: string) {
+    return api.get("/v1/shp/resolve-pair", {
+      params: { space_a: spaceA, space_b: spaceB },
+    })
+  },
+}
+
+export const qgisApi = {
+  runAnalysis(payload: {
+    task_type: string
+    parameters: Record<string, any>
+  }) {
+    return api.post("/v1/qgis/run", payload)
+  },
+  getStatus(taskId: string) {
+    return api.get(`/v1/qgis/status/${taskId}`)
+  },
+  getAlgorithms() {
+    return api.get("/v1/qgis/algorithms")
+  },
+  getResults() {
+    return api.get("/v1/qgis/results")
+  },
+  getResultGeoJson(filename: string) {
+    return api.get(`/v1/qgis/results/${filename}`)
+  },
+  runSync(payload: {
+    task_type: string
+    parameters: Record<string, any>
+  }) {
+    return api.post("/v1/qgis/run-sync", payload)
+  },
+  clearResults() {
+    return api.delete("/v1/qgis/results")
+  },
+  getAreaStats(filename: string) {
+    return api.get(`/v1/qgis/results/${filename}/area-stats`)
+  },
+  downloadResult(filename: string) {
+    return api.get(`/v1/qgis/results/${filename}/download`, { responseType: "blob" })
+  },
+  exportGeoJson(filename: string) {
+    return api.get(`/v1/qgis/results/${filename}/export-geojson`, { responseType: "blob" })
+  },
+  runComplianceCheck() {
+    return api.post("/v1/qgis/compliance-check")
+  },
+}
+
+export default api
+
+export const aiApi = {
+  chat(message: string, context = "") {
+    return api.post("/v1/ai/chat", { message, context }, { timeout: 130000 })
+  },
+}
