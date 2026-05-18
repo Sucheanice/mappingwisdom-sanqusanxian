@@ -967,34 +967,35 @@ async def run_full_cross_detect():
                 try:
                     path_a = available[source]
                     path_b = available[target]
+                    
+                    logger.info(f"[full-cross-detect] 正在分析: {pair_name}")
+                    logger.info(f"[full-cross-detect]   图层A: {path_a}")
+                    logger.info(f"[full-cross-detect]   图层B: {path_b}")
+                    
                     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
                     output_filename = f"cross_{source}_{target}_{ts}.shp"
                     output_path = str(OUTPUTS_DIR / output_filename)
 
-                    task_params = {
-                        "task_type": "intersection",
-                        "input_layer": path_a,
-                        "overlay_layer": path_b,
-                        "output_path": output_path,
-                    }
-
-                    qgis_result = await _execute_qgis(task_params)
+                    # 使用 geopandas 执行相交分析（替代 QGIS 子进程）
+                    qgis_result = await _gp_intersection(path_a, path_b, output_path)
                     pairs_executed += 1
+                    
+                    logger.info(f"[full-cross-detect] 相交分析结果: success={qgis_result.get('success')}")
 
                     conflict_count = 0
                     conflict_area_sqkm = 0.0
                     conflict_area_hectare = 0.0
                     conflict_area_mu = 0.0
                     status = "error"
-                    reason = qgis_result.get("error", "QGIS 处理失败")
+                    reason = qgis_result.get("error", "处理失败")
 
                     if qgis_result.get("success"):
                         output_path_shp = Path(output_path)
                         if not output_path_shp.exists():
-                            reason = "QGIS 报告成功但输出文件未生成"
+                            reason = "输出文件未生成"
                         else:
                             gdf = gpd.read_file(output_path_shp)
-                            conflict_count = len(gdf)
+                            conflict_count = qgis_result.get("feature_count", len(gdf))
                             if conflict_count > 0:
                                 if gdf.crs and gdf.crs != 'EPSG:4326':
                                     gdf = gdf.to_crs('EPSG:4326')
@@ -1628,6 +1629,55 @@ AGENT_SYSTEM_PROMPT = """你是一个国土空间规划智能分析助手，负�
 - 每次最多调用一个工具，等待结果后再继续。回复用中文，简洁直接。"""
 
 
+async def _gp_intersection(path_a: str, path_b: str, output_path: str) -> dict:
+    """使用 geopandas 执行相交分析（替代 QGIS 子进程）"""
+    import geopandas as gpd
+    from shapely.errors import TopologicalError
+    
+    try:
+        gdf_a = gpd.read_file(path_a)
+        gdf_b = gpd.read_file(path_b)
+        
+        # 确保坐标系一致（统一转换为 EPSG:4326）
+        if gdf_a.crs and gdf_a.crs != 'EPSG:4326':
+            try:
+                gdf_a = gdf_a.to_crs('EPSG:4326')
+            except Exception as e:
+                logger.warning(f"图层A坐标系转换失败: {e}")
+        
+        if gdf_b.crs and gdf_b.crs != 'EPSG:4326':
+            try:
+                gdf_b = gdf_b.to_crs('EPSG:4326')
+            except Exception as e:
+                logger.warning(f"图层B坐标系转换失败: {e}")
+        
+        # 执行相交分析
+        try:
+            result_gdf = gpd.overlay(gdf_a, gdf_b, how='intersection', keep_geom_type=True)
+        except TopologicalError as e:
+            logger.warning(f"几何拓扑错误，尝试修复: {e}")
+            # 尝试修复几何拓扑问题
+            gdf_a['geometry'] = gdf_a.geometry.buffer(0)
+            gdf_b['geometry'] = gdf_b.geometry.buffer(0)
+            result_gdf = gpd.overlay(gdf_a, gdf_b, how='intersection', keep_geom_type=True)
+        
+        # 保存结果
+        result_gdf.to_file(output_path, driver='ESRI Shapefile', encoding='utf-8')
+        
+        return {
+            "success": True,
+            "feature_count": len(result_gdf),
+            "message": "相交分析完成"
+        }
+    except Exception as e:
+        logger.error(f"geopandas 相交分析失败: {e}")
+        return {
+            "success": False,
+            "error": str(e),
+            "message": f"相交分析失败: {str(e)[:200]}"
+        }
+
+
 async def _execute_agent_tool(tool_name: str, tool_args: dict) -> str:
     """执行 Agent 工具并返回 JSON 字符串结果"""
     from .shp import SPACE_MAPPING
@@ -1675,17 +1725,19 @@ async def _execute_agent_tool(tool_name: str, tool_args: dict) -> str:
                 try:
                     path_a = available[source]
                     path_b = available[target]
+                    
+                    logger.info(f"[agent-tool] 正在分析: {pair_name}")
+                    logger.info(f"[agent-tool]   图层A: {path_a}")
+                    logger.info(f"[agent-tool]   图层B: {path_b}")
+                    
                     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
                     output_filename = f"cross_{source}_{target}_{ts}.shp"
                     output_path = str(OUTPUTS_DIR / output_filename)
-
-                    task_params = {
-                        "task_type": "intersection",
-                        "input_layer": path_a,
-                        "overlay_layer": path_b,
-                        "output_path": output_path,
-                    }
-                    qgis_result = await _execute_qgis(task_params)
+                    
+                    # 使用 geopandas 执行相交分析（替代 QGIS 子进程）
+                    qgis_result = await _gp_intersection(path_a, path_b, output_path)
+                    
+                    logger.info(f"[agent-tool] 相交分析结果: success={qgis_result.get('success')}, count={qgis_result.get('feature_count', 0)}")
 
                     conflict_count = 0
                     conflict_area_hectare = 0.0
@@ -1700,7 +1752,7 @@ async def _execute_agent_tool(tool_name: str, tool_args: dict) -> str:
                         else:
                             import geopandas as gpd
                             gdf = gpd.read_file(output_path_shp)
-                            conflict_count = len(gdf)
+                            conflict_count = qgis_result.get("feature_count", len(gdf))
                             if conflict_count > 0:
                                 if gdf.crs and gdf.crs != 'EPSG:4326':
                                     gdf = gdf.to_crs('EPSG:4326')
@@ -1717,7 +1769,7 @@ async def _execute_agent_tool(tool_name: str, tool_args: dict) -> str:
                     logger.warning(f"全交叉检测配对失败 {pair_name}: {pair_err}")
                     output_filename = ""
                     status = "error"
-                    reason = f"异常: {str(pair_err)[:100]}"
+                    reason = f"异常: {str(pair_err)[:200]}"
                     conflict_count = 0
                     conflict_area_hectare = 0.0
                     conflict_area_mu = 0.0
@@ -1789,6 +1841,10 @@ async def _execute_agent_tool(tool_name: str, tool_args: dict) -> str:
 
         path_a = str(src_files[0].resolve())
         path_b = str(tgt_files[0].resolve())
+        
+        logger.info(f"[agent-tool] 配对分析: {source} × {target}")
+        logger.info(f"[agent-tool]   图层A: {path_a}")
+        logger.info(f"[agent-tool]   图层B: {path_b}")
 
         from datetime import datetime
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1796,13 +1852,10 @@ async def _execute_agent_tool(tool_name: str, tool_args: dict) -> str:
         output_filename = f"pair_{source}_{target}_{ts}.shp"
         output_path = str(OUTPUTS_DIR / output_filename)
 
-        task_params = {
-            "task_type": algorithm,
-            "input_layer": path_a,
-            "overlay_layer": path_b,
-            "output_path": output_path,
-        }
-        qgis_result = await _execute_qgis(task_params)
+        # 使用 geopandas 执行相交分析（替代 QGIS 子进程）
+        qgis_result = await _gp_intersection(path_a, path_b, output_path)
+        
+        logger.info(f"[agent-tool] 配对分析结果: success={qgis_result.get('success')}")
 
         if not qgis_result.get("success"):
             return json.dumps({"success": False, "error": qgis_result.get("error", "分析失败")}, ensure_ascii=False)
@@ -1813,7 +1866,7 @@ async def _execute_agent_tool(tool_name: str, tool_args: dict) -> str:
 
         import geopandas as gpd
         gdf = gpd.read_file(output_path_shp)
-        feature_count = len(gdf)
+        feature_count = qgis_result.get("feature_count", len(gdf))
         area_ha = 0.0
         area_mu = 0.0
         if feature_count > 0:
