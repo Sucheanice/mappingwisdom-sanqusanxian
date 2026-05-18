@@ -1,0 +1,10 @@
+{
+  "batch_id": "cross_20260513_170548",
+  "run_type": "全交叉检测",
+  "timestamp": "2026-05-13T17:05:54.494486",
+  "filenames": [
+    "cross_agricultural_space_farmland_redline_20260513_170548.shp",
+    "cross_agricultural_space_urban_space_20260513_170552.shp",
+    "cross_farmland_redline_urban_space_20260513_170553.shp"
+  ]
+}

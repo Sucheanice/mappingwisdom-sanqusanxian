@@ -73,9 +73,13 @@ const ERROR_MESSAGES: Record<string, (ctx?: Record<string, string>) => string> =
 const GUIDANCE_TEMPLATES: Record<WorkflowState, (ctx?: Record<string, any>) => string> = {
   INTENT_PARSING: () =>
     "您好！我是三区三线空间分析助手。请告诉我您想分析什么？\n例如：\n" +
-    '• "检测城镇空间与生态红线的冲突"\n' +
+    '• "我想检测城镇空间和生态红线的冲突"\n' +
+    '• "城镇开发边界有没有侵占永久基本农田"\n' +
+    '• "农业空间和生态保护红线有重叠吗"\n' +
+    '• "看看生态空间里有哪些城镇空间的用地"\n' +
     '• "统计城镇空间的面积"\n' +
-    '• "分析城镇空间、农业空间和生态空间的全交叉冲突"',
+    '• "永久基本农田和农业空间各有多少面积"\n' +
+    '• "分析城镇空间、农业空间和生态空间三者的全交叉冲突"',
   WAITING_UPLOAD: (ctx) => {
     const current = ctx?.currentType || "数据"
     const pending = ctx?.pendingTypes || []
@@ -364,7 +368,6 @@ export function useWorkflowState() {
     manualOverride,
     transition,
     parseIntent,
-    parseAnalysisIntent,
     startUploadFlow,
     addUploadedCategory,
     nextUploadType,
@@ -379,7 +382,5 @@ export function useWorkflowState() {
     suggestAnalysisChoices,
     reset,
     removeUploadedCategory,
-    CATEGORY_KEYWORDS,
-    CATEGORY_KEY_MAP,
   }
 }

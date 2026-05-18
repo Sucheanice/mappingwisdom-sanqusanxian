@@ -1,0 +1,91 @@
+{
+  "report_title": "三区三线冲突检测分析报告",
+  "generated_at": "2026-05-12T14:01:13.300548",
+  "result_files": [
+    "cross_agricultural_space_farmland_redline_20260512_135720.shp",
+    "cross_agricultural_space_urban_space_20260512_135215.shp",
+    "cross_agricultural_space_urban_space_20260512_135721.shp",
+    "cross_farmland_redline_urban_space_20260512_135722.shp",
+    "pair_agricultural_space_urban_space_20260512_112754.shp",
+    "pair_agricultural_space_urban_space_20260512_133907.shp",
+    "pair_urban_space_agricultural_space_20260512_105600.shp"
+  ],
+  "analysis_filenames": [
+    "cross_agricultural_space_farmland_redline_20260512_135720.shp",
+    "cross_agricultural_space_urban_space_20260512_135215.shp",
+    "cross_agricultural_space_urban_space_20260512_135721.shp",
+    "cross_farmland_redline_urban_space_20260512_135722.shp",
+    "pair_agricultural_space_urban_space_20260512_112754.shp",
+    "pair_agricultural_space_urban_space_20260512_133907.shp",
+    "pair_urban_space_agricultural_space_20260512_105600.shp"
+  ],
+  "chapter_1_project_overview": {
+    "analysis_date": "2026-05-12",
+    "data_sources": [
+      "农业空间",
+      "城镇空间",
+      "永久基本农田保护红线"
+    ],
+    "data_filenames": [
+      "ecological_space_test.shp",
+      "farmland_redline_test.shp",
+      "urban_space_test.shp"
+    ],
+    "detection_purpose": "冲突检测",
+    "coordinate_system": "EPSG:4326 (CGCS2000)"
+  },
+  "chapter_2_methods": {
+    "technical_route": "数据预处理 → 空间叠加相交分析(Intersection) → 冲突图斑生成 → 面积计算",
+    "algorithms_used": [
+      "intersection"
+    ],
+    "software": "QGIS Python API + geopandas",
+    "area_calculation": "pyproj 测地面积计算"
+  },
+  "chapter_4_conflict_classification": {
+    "management_boundary_conflicts": [
+      {
+        "filename": "cross_agricultural_space_farmland_redline_20260512_135720.shp",
+        "conflict_type": "空间冲突"
+      },
+      {
+        "filename": "cross_agricultural_space_urban_space_20260512_135215.shp",
+        "conflict_type": "空间冲突"
+      },
+      {
+        "filename": "cross_agricultural_space_urban_space_20260512_135721.shp",
+        "conflict_type": "空间冲突"
+      },
+      {
+        "filename": "cross_farmland_redline_urban_space_20260512_135722.shp",
+        "conflict_type": "空间冲突"
+      },
+      {
+        "filename": "pair_agricultural_space_urban_space_20260512_112754.shp",
+        "conflict_type": "空间冲突"
+      },
+      {
+        "filename": "pair_agricultural_space_urban_space_20260512_133907.shp",
+        "conflict_type": "空间冲突"
+      },
+      {
+        "filename": "pair_urban_space_agricultural_space_20260512_105600.shp",
+        "conflict_type": "空间冲突"
+      }
+    ],
+    "total_classified": 7
+  },
+  "chapter_5_compliance_conclusion": {
+    "overall_result": "冲突",
+    "conclusions": [
+      {
+        "item": "总体冲突",
+        "result": "3 个冲突斑块",
+        "detail": "总面积 1376.07 ha / 20641.04 亩"
+      }
+    ]
+  },
+  "chapter_6_recommendations": [
+    "建议进一步核查冲突图斑的合规性"
+  ]
+}

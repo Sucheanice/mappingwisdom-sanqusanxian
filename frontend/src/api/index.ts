@@ -93,13 +93,14 @@ export const qgisApi = {
   exportGeoJson(filename: string) {
     return api.get(`/v1/qgis/results/${filename}/export-geojson`, { responseType: "blob" })
   },
-  runComplianceCheck() {
-    return api.post("/v1/qgis/compliance-check")
+  runFullCrossDetect() {
+    return api.post("/v1/qgis/full-cross-detect")
   },
   generateReport(payload: {
     result_files: string[]
     source_categories?: string[]
     target_categories?: string[]
+    data_filenames?: string[]
     analysis_type?: string
   }) {
     return api.post("/v1/qgis/analysis-report", payload)
@@ -113,6 +114,82 @@ export const qgisApi = {
   },
   getExportHistory() {
     return api.get("/v1/qgis/export-history")
+  },
+  downloadExport(date: string, reportName: string) {
+    return api.get("/v1/qgis/export-download", {
+      params: { date, report_name: reportName },
+      responseType: "blob",
+    })
+  },
+}
+
+export const qgisaiApi = {
+  runAnalysis(payload: {
+    task_type: string
+    parameters: Record<string, any>
+  }) {
+    return api.post("/v1/qgisai/run", payload)
+  },
+  getStatus(taskId: string) {
+    return api.get(`/v1/qgisai/status/${taskId}`)
+  },
+  getAlgorithms() {
+    return api.get("/v1/qgisai/algorithms")
+  },
+  getResults() {
+    return api.get("/v1/qgisai/results")
+  },
+  getResultGeoJson(filename: string) {
+    return api.get(`/v1/qgisai/results/${filename}`)
+  },
+  runSync(payload: {
+    task_type: string
+    parameters: Record<string, any>
+  }) {
+    return api.post("/v1/qgisai/run-sync", payload)
+  },
+  clearResults() {
+    return api.delete("/v1/qgisai/results")
+  },
+  getAreaStats(filename: string) {
+    return api.get(`/v1/qgisai/results/${filename}/area-stats`)
+  },
+  downloadResult(filename: string) {
+    return api.get(`/v1/qgisai/results/${filename}/download`, { responseType: "blob" })
+  },
+  exportGeoJson(filename: string) {
+    return api.get(`/v1/qgisai/results/${filename}/export-geojson`, { responseType: "blob" })
+  },
+  runFullCrossDetect() {
+    return api.post("/v1/qgisai/full-cross-detect")
+  },
+  generateReport(payload: {
+    result_files: string[]
+    source_categories?: string[]
+    target_categories?: string[]
+    data_filenames?: string[]
+    analysis_type?: string
+  }) {
+    return api.post("/v1/qgisai/analysis-report", payload)
+  },
+  exportReport(payload: {
+    report_name: string
+    result_files: string[]
+    report_json: Record<string, any>
+  }) {
+    return api.post("/v1/qgisai/export-report", payload)
+  },
+  getExportHistory() {
+    return api.get("/v1/qgisai/export-history")
+  },
+  downloadExport(date: string, reportName: string) {
+    return api.get("/v1/qgisai/export-download", {
+      params: { date, report_name: reportName },
+      responseType: "blob",
+    })
+  },
+  agentChat(message: string, history: { role: string; content: string }[]) {
+    return api.post("/v1/qgisai/agent-chat", { message, history }, { timeout: 310000 })
   },
 }
 

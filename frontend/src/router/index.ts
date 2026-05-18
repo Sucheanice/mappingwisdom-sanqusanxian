@@ -3,8 +3,8 @@ import { createRouter, createWebHistory } from "vue-router"
 const router = createRouter({
   history: createWebHistory(),
   routes: [
-    { path: "/", redirect: "/sanqu" },
-    { path: "/sanqu", component: () => import("../views/SanquView.vue") },
+    { path: "/", redirect: "/sanqu-ai" },
+    { path: "/sanqu-ai", component: () => import("../views/SanquViewAI.vue") },
   ],
 })
 

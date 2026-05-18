@@ -3,9 +3,12 @@ import platform
 import subprocess
 import json
 import asyncio
+import zipfile
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Optional, Dict
 from fastapi import APIRouter, HTTPException, BackgroundTasks, Query, Body
+from fastapi.responses import FileResponse, StreamingResponse, Response
 from pydantic import BaseModel
 import logging
 import httpx
@@ -84,10 +87,11 @@ def build_qgis_code():
     return f'''
 import sys, os, json
 
-qgis_base = r"{qgis_base}"
-python_path = os.path.join(qgis_base, "apps", "qgis-ltr", "python")
-plugins_path = os.path.join(python_path, "plugins")
-sys.path.insert(0, python_path)
+qgis_base = r"{qgis_base}" if "{qgis_base}" != "/usr" else "/usr"
+plugins_path = "/usr/share/qgis/python/plugins"
+python_path = os.path.join(qgis_base, "apps", "qgis-ltr", "python") if "apps" in qgis_base else ""
+plugins_path = os.path.join(python_path, "plugins") if python_path else "/usr/share/qgis/python/plugins"
+if python_path: sys.path.insert(0, python_path)
 sys.path.insert(0, plugins_path)
 
 from qgis.core import QgsApplication, QgsProcessingContext, QgsProcessingFeedback
@@ -241,12 +245,22 @@ task_status = {}
 
 
 def get_qgis_python():
-    """获取 QGIS 自带的 Python 解释器路径"""
-    candidates = [
-        Path(QGIS_INSTALL_PATH) / "apps" / "Python312" / "python.exe",
-        Path(QGIS_INSTALL_PATH) / "bin" / "python.exe",
-        Path(QGIS_INSTALL_PATH) / "apps" / "Python39" / "python.exe",
-    ]
+    """获取 QGIS Python 解释器路径（跨平台）"""
+    system = platform.system()
+    
+    if system == "Windows":
+        candidates = [
+            Path(QGIS_INSTALL_PATH) / "apps" / "Python312" / "python.exe",
+            Path(QGIS_INSTALL_PATH) / "bin" / "python.exe",
+            Path(QGIS_INSTALL_PATH) / "apps" / "Python39" / "python.exe",
+        ]
+    else:  # Linux/macOS
+        # Ubuntu/Debian 安装的 python3-qgis 使用系统 Python
+        candidates = [
+            Path("/usr/bin/python3"),
+            Path("/usr/bin/python"),
+        ]
+    
     for p in candidates:
         if p.exists():
             return str(p)
@@ -254,13 +268,26 @@ def get_qgis_python():
 
 
 def get_qgis_env():
-    """获取 QGIS 子进程所需的环境变量"""
+    """获取 QGIS 子进程所需的环境变量（跨平台）"""
     env = os.environ.copy()
-    path_sep = ";" if platform.system() == "Windows" else ":"
-    qgis_bin_path = str(Path(QGIS_INSTALL_PATH) / "bin")
-    qgis_python_path = f"{QGIS_INSTALL_PATH}/apps/qgis-ltr/python"
+    system = platform.system()
+    
+    if system == "Windows":
+        path_sep = ";"
+        qgis_bin_path = str(Path(QGIS_INSTALL_PATH) / "bin")
+        qgis_python_path = f"{QGIS_INSTALL_PATH}/apps/qgis-ltr/python"
+        plugin_path = f"{QGIS_INSTALL_PATH}/apps/qgis-ltr/plugins"
+    else:
+        path_sep = ":"
+        qgis_bin_path = "/usr/lib/qgis/bin:/usr/bin"
+        # Ubuntu python3-qgis 的包路径
+        qgis_python_path = "/usr/lib/python3/dist-packages"
+        plugin_path = "/usr/share/qgis/python/plugins"
+    
     env['PATH'] = f"{qgis_bin_path}{path_sep}{env.get('PATH', '')}"
     env['PYTHONPATH'] = f"{qgis_python_path}{path_sep}{env.get('PYTHONPATH', '')}"
+    env['QGIS_PLUGINPATH'] = plugin_path
+    
     return env
 
 
@@ -798,135 +825,138 @@ async def get_area_statistics(filename: str):
 
 
 # ============================================================================
-# 合规规则引擎
+# 全交叉冲突检测
 # ============================================================================
 
-COMPLIANCE_RULES = [
-    {"source": "urban_boundary", "target": "farmland_redline",
-     "name": "城镇开发边界-永久基本农田红线", "description": "城镇开发边界不得侵占永久基本农田"},
-    {"source": "urban_boundary", "target": "ecological_redline",
-     "name": "城镇开发边界-生态保护红线", "description": "城镇开发边界不得侵占生态保护红线"},
-    {"source": "urban_space", "target": "farmland_redline",
-     "name": "城镇空间-永久基本农田红线", "description": "城镇空间不得侵占永久基本农田"},
-    {"source": "urban_space", "target": "ecological_redline",
-     "name": "城镇空间-生态保护红线", "description": "城镇空间不得侵占生态保护红线"},
-    {"source": "urban_space", "target": "ecological_space",
-     "name": "城镇空间-生态空间", "description": "城镇空间不得侵占生态空间"},
-    {"source": "agricultural_space", "target": "ecological_redline",
-     "name": "农业空间-生态保护红线", "description": "农业空间不得侵占生态保护红线"},
-]
+CATEGORY_LABELS: dict[str, str] = {
+    "urban_space": "城镇空间",
+    "agricultural_space": "农业空间",
+    "ecological_space": "生态空间",
+    "urban_boundary": "城镇开发边界",
+    "farmland_redline": "永久基本农田保护红线",
+    "ecological_redline": "生态保护红线",
+}
 
 
-class ComplianceCheckRequest(BaseModel):
-    category_a: str
-    category_b: str
-
-
-@router.post("/compliance-check")
-async def run_compliance_check():
-    """运行全部合规检测规则，返回冲突报告"""
-    from .shp import SPACE_MAPPING, get_category_dir
+@router.post("/full-cross-detect")
+async def run_full_cross_detect():
+    """对已上传的所有分类做 C(n,2) 两两相交分析，输出冲突检测结果"""
+    from .shp import SPACE_MAPPING
+    import geopandas as gpd
 
     try:
-        available_categories = {}
+        available: dict[str, str] = {}
         for key, dir_path in SPACE_MAPPING.items():
             if dir_path.exists():
                 shp_files = list(dir_path.glob("*.shp"))
                 if shp_files:
-                    available_categories[key] = str(shp_files[0].resolve())
+                    available[key] = str(shp_files[0].resolve())
 
-        results = []
+        cat_keys = sorted(available.keys())
+        if len(cat_keys) < 2:
+            raise HTTPException(status_code=400, detail=f"至少需要 2 类数据才能执行全交叉检测，当前仅 {len(cat_keys)} 类：{', '.join(CATEGORY_LABELS.get(k, k) for k in cat_keys)}")
+
+        from datetime import datetime
+        import uuid
+
+        batch_id = f"cross_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        results: list[dict] = []
+        pairs_executed = 0
         conflicts_found = 0
 
-        for rule in COMPLIANCE_RULES:
-            source = rule["source"]
-            target = rule["target"]
+        for i in range(len(cat_keys)):
+            for j in range(i + 1, len(cat_keys)):
+                source = cat_keys[i]
+                target = cat_keys[j]
+                source_label = CATEGORY_LABELS.get(source, source)
+                target_label = CATEGORY_LABELS.get(target, target)
+                pair_name = f"{source_label} × {target_label}"
 
-            if source not in available_categories or target not in available_categories:
+                try:
+                    path_a = available[source]
+                    path_b = available[target]
+                    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    output_filename = f"cross_{source}_{target}_{ts}.shp"
+                    output_path = str(OUTPUTS_DIR / output_filename)
+
+                    task_params = {
+                        "task_type": "intersection",
+                        "input_layer": path_a,
+                        "overlay_layer": path_b,
+                        "output_path": output_path,
+                    }
+
+                    qgis_result = await _execute_qgis(task_params)
+                    pairs_executed += 1
+
+                    conflict_count = 0
+                    conflict_area_sqkm = 0.0
+                    conflict_area_hectare = 0.0
+                    conflict_area_mu = 0.0
+                    status = "error"
+                    reason = qgis_result.get("error", "QGIS 处理失败")
+
+                    if qgis_result.get("success"):
+                        output_path_shp = Path(output_path)
+                        if not output_path_shp.exists():
+                            reason = "QGIS 报告成功但输出文件未生成"
+                        else:
+                            gdf = gpd.read_file(output_path_shp)
+                            conflict_count = len(gdf)
+                            if conflict_count > 0:
+                                if gdf.crs and gdf.crs != 'EPSG:4326':
+                                    gdf = gdf.to_crs('EPSG:4326')
+                                geojson = gdf.__geo_interface__
+                                stats = calculate_geodesic_area_sqkm(geojson)
+                                conflict_area_sqkm = stats["total_area_sqkm"]
+                                conflict_area_hectare = stats["total_area_hectare"]
+                                conflict_area_mu = stats["total_area_mu"]
+                                conflicts_found += 1
+                                status = "conflict"
+                            else:
+                                status = "ok"
+
+                except Exception as pair_err:
+                    logger.warning(f"全交叉检测配对失败 {pair_name}: {pair_err}")
+                    output_filename = ""
+                    pairs_executed += 1
+                    status = "error"
+                    reason = f"配对处理异常: {str(pair_err)}"
+                    conflict_count = 0
+                    conflict_area_sqkm = 0.0
+                    conflict_area_hectare = 0.0
+                    conflict_area_mu = 0.0
+
                 results.append({
-                    "rule": rule["name"],
                     "source": source,
                     "target": target,
-                    "status": "skipped",
-                    "reason": f"缺少数据: {source if source not in available_categories else ''}{'和' if source not in available_categories and target not in available_categories else ''}{target if target not in available_categories else ''} 分类无SHP文件",
-                    "conflict_area_sqkm": 0,
-                    "conflict_count": 0,
+                    "source_label": source_label,
+                    "target_label": target_label,
+                    "pair_name": pair_name,
+                    "output_filename": output_filename,
+                    "status": status,
+                    "conflict_count": conflict_count,
+                    "conflict_area_sqkm": round(conflict_area_sqkm, 6),
+                    "conflict_area_hectare": round(conflict_area_hectare, 4),
+                    "conflict_area_mu": round(conflict_area_mu, 2),
+                    "reason": reason if status == "error" else "",
                 })
-                continue
-
-            path_a = available_categories[source]
-            path_b = available_categories[target]
-
-            from datetime import datetime
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_path = str(OUTPUTS_DIR / f"compliance_{source}_{target}_{ts}.shp")
-
-            task_params = {
-                "task_type": "intersection",
-                "input_layer": path_a,
-                "overlay_layer": path_b,
-                "output_path": output_path,
-            }
-
-            qgis_result = await _execute_qgis(task_params)
-
-            if not qgis_result.get("success"):
-                results.append({
-                    "rule": rule["name"],
-                    "source": source,
-                    "target": target,
-                    "status": "error",
-                    "reason": qgis_result.get("error", "分析执行失败"),
-                    "conflict_area_sqkm": 0,
-                    "conflict_count": 0,
-                })
-                continue
-
-            import geopandas as gpd
-            output_path_shp = Path(output_path)
-            conflict_count = 0
-            conflict_area = 0.0
-
-            try:
-                if output_path_shp.exists():
-                    gdf = gpd.read_file(output_path_shp)
-                    conflict_count = len(gdf)
-                    if conflict_count > 0:
-                        if gdf.crs and gdf.crs != 'EPSG:4326':
-                            gdf = gdf.to_crs('EPSG:4326')
-                        geojson = gdf.__geo_interface__
-                        stats = calculate_geodesic_area_sqkm(geojson)
-                        conflict_area = stats["total_area_sqkm"]
-            except Exception as e:
-                logger.warning(f"读取合规检测结果失败 {rule['name']}: {e}")
-
-            status = "conflict" if conflict_count > 0 else "ok"
-            if status == "conflict":
-                conflicts_found += 1
-
-            results.append({
-                "rule": rule["name"],
-                "source": source,
-                "target": target,
-                "status": status,
-                "description": rule["description"],
-                "conflict_count": conflict_count,
-                "conflict_area_sqkm": round(conflict_area, 6),
-                "conflict_area_hectare": round(conflict_area * 100, 4),
-                "conflict_area_mu": round(conflict_area * 1500, 2),
-            })
 
         return {
             "success": True,
-            "total_rules": len(COMPLIANCE_RULES),
-            "rules_executed": len([r for r in results if r["status"] != "skipped"]),
+            "batch_id": batch_id,
+            "total_categories": len(cat_keys),
+            "total_pairs": len(results),
+            "pairs_executed": pairs_executed,
             "conflicts_found": conflicts_found,
             "results": results,
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"合规检测失败: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"合规检测失败: {str(e)}")
+        logger.error(f"全交叉检测失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"全交叉检测失败: {str(e)}")
 
 
 # ============================================================================
@@ -936,8 +966,6 @@ async def run_compliance_check():
 @router.get("/results/{filename}/download")
 async def download_result_file(filename: str):
     """下载分析结果文件（SHP/GeoJSON）"""
-    from fastapi.responses import FileResponse
-
     file_path = OUTPUTS_DIR / filename
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="结果文件不存在")
@@ -961,8 +989,6 @@ async def download_result_file(filename: str):
 @router.get("/results/{filename}/export-geojson")
 async def export_result_as_geojson(filename: str):
     """将分析结果导出为 GeoJSON 格式下载"""
-    from fastapi.responses import Response
-
     try:
         file_path = OUTPUTS_DIR / filename
         if not file_path.exists():
@@ -1000,6 +1026,7 @@ class AnalysisReportRequest(BaseModel):
     result_files: list[str]
     source_categories: Optional[list[str]] = None
     target_categories: Optional[list[str]] = None
+    data_filenames: Optional[list[str]] = None
     analysis_type: str = "conflict_detect"
 
 
@@ -1019,6 +1046,7 @@ async def generate_analysis_report(request: AnalysisReportRequest):
         "chapter_1_project_overview": {
             "analysis_date": __import__("datetime").datetime.now().isoformat(),
             "data_sources": request.source_categories or [],
+            "data_filenames": request.data_filenames or [],
             "target_layers": request.target_categories or [],
             "detection_purpose": "冲突检测" if request.analysis_type == "conflict_detect" else "面积统计",
             "coordinate_system": "EPSG:4326 (CGCS2000)",
@@ -1120,8 +1148,8 @@ async def generate_analysis_report(request: AnalysisReportRequest):
     total_conflicts = sum(
         1 for d in report["chapter_3_conflict_results"]["details"] if d.get("status") == "conflict"
     )
-    total_area = sum(
-        d.get("total_area_sqkm", 0) for d in report["chapter_3_conflict_results"]["summary_table"]
+    total_conflict_area = sum(
+        d.get("total_area_sqkm", 0) for d in report["chapter_3_conflict_results"]["details"] if d.get("status") == "conflict"
     )
 
     if total_conflicts == 0 and len(report["chapter_3_conflict_results"]["details"]) > 0:
@@ -1132,11 +1160,11 @@ async def generate_analysis_report(request: AnalysisReportRequest):
             "detail": "项目用地与三区三线管控要求不冲突",
         })
     elif total_conflicts > 0:
-        report["chapter_5_compliance_conclusion"]["overall_result"] = "有条件通过" if total_area < 1.0 else "不通过"
+        report["chapter_5_compliance_conclusion"]["overall_result"] = "有条件通过" if total_conflict_area < 1.0 else "不通过"
         report["chapter_5_compliance_conclusion"]["conclusions"].append({
             "item": "三区三线管控",
             "result": report["chapter_5_compliance_conclusion"]["overall_result"],
-            "detail": f"存在 {total_conflicts} 处可协调冲突" if total_area < 1.0 else f"存在 {total_conflicts} 处冲突，总面积 {round(total_area, 4)} km²",
+            "detail": f"存在 {total_conflicts} 处可协调冲突" if total_conflict_area < 1.0 else f"存在 {total_conflicts} 处冲突，总面积 {round(total_conflict_area, 4)} km²",
         })
 
     report["chapter_6_recommendations"] = [
@@ -1150,11 +1178,12 @@ async def generate_analysis_report(request: AnalysisReportRequest):
 
 @router.post("/export-report")
 async def export_report(request: ExportReportRequest):
-    """将分析报告保存到 exports 目录，返回下载路径"""
-    from datetime import date
+    """将分析报告保存到 exports 目录，每次导出创建新文件夹（带时间戳避免覆盖）"""
+    from datetime import date, datetime
 
     today = date.today().isoformat()
-    export_dir = EXPORTS_DIR / today / request.report_name
+    ts = datetime.now().strftime("%H%M%S")
+    export_dir = EXPORTS_DIR / today / f"{request.report_name}_{ts}"
     export_dir.mkdir(parents=True, exist_ok=True)
 
     json_path = export_dir / "冲突报告.json"
@@ -1190,6 +1219,9 @@ def _build_markdown_report(report: dict) -> str:
     overview = report.get("chapter_1_project_overview", {})
     lines.append(f"- 检测日期：{overview.get('analysis_date', '')}")
     lines.append(f"- 数据来源：{', '.join(overview.get('data_sources', [])) or '未指定'}")
+    filenames = overview.get('data_filenames', [])
+    if filenames:
+        lines.append(f"- 数据文件：{', '.join(filenames)}")
     lines.append(f"- 检测目的：{overview.get('detection_purpose', '冲突检测')}")
     lines.append(f"- 坐标系统：{overview.get('coordinate_system', 'EPSG:4326')}")
     lines.append("")
@@ -1248,3 +1280,105 @@ async def list_export_history():
             })
 
     return {"success": True, "history": history}
+
+
+def _resolve_export_dir(date: str, report_name: str) -> Path:
+    """解析导出目录：先精确匹配，再模糊匹配（兼容带/不带时间戳的旧记录）"""
+    date_dir = EXPORTS_DIR / date
+    if not date_dir.exists():
+        logger.warning(f"[export-download] 日期目录不存在: {date_dir}")
+        return EXPORTS_DIR / date / report_name  # 返回预期路径，调用方会 404
+
+    exact = date_dir / report_name
+    if exact.exists() and exact.is_dir():
+        logger.info(f"[export-download] 精确匹配成功: {exact}")
+        return exact
+
+    # 模糊匹配：report_name 可能缺少时间戳后缀，在当前日期下查找前缀匹配
+    logger.info(f"[export-download] 精确匹配失败，尝试模糊匹配: date_dir={date_dir}, report_name={report_name}")
+    for d in sorted(date_dir.iterdir(), reverse=True):
+        if d.is_dir() and d.name.startswith(report_name):
+            logger.info(f"[export-download] 模糊匹配成功: {d}")
+            return d
+
+    logger.warning(f"[export-download] 模糊匹配也失败，所有目录: {[d.name for d in sorted(date_dir.iterdir()) if d.is_dir()]}")
+    return exact  # 找不到，返回预期路径让调用方报 404
+
+
+def _safe_zip_name(name: str) -> str:
+    """将文件名中的非ASCII字符映射为ASCII安全名称，确保zipfile兼容性"""
+    KNOWN = {
+        "冲突报告.json": "conflict_report.json",
+        "冲突报告.md": "conflict_report.md",
+    }
+    if name in KNOWN:
+        return KNOWN[name]
+    import re
+    safe = re.sub(r'[^\x00-\x7F]', '_', name)
+    safe = re.sub(r'_{2,}', '_', safe)
+    safe = safe.replace("×", "_x_").replace("·", "_")
+    return safe
+
+
+def _safe_filename(name: str) -> str:
+    """生成安全的下载文件名（用于 Content-Disposition），只保留ASCII和部分安全字符"""
+    import re
+    safe = re.sub(r'[^\x00-\x7F]', '_', name)
+    safe = safe.replace("×", "_x_").replace("·", "_")
+    safe = re.sub(r'_{2,}', '_', safe)
+    safe = re.sub(r'^_|_$', '', safe)
+    return safe
+
+
+@router.get("/export-download")
+async def download_export_zip(date: str, report_name: str):
+    """将指定导出文件夹打包为 ZIP 下载"""
+    export_dir = _resolve_export_dir(date, report_name)
+    if not export_dir.exists() or not export_dir.is_dir():
+        available = []
+        date_dir = EXPORTS_DIR / date
+        if date_dir.exists():
+            available = [d.name for d in sorted(date_dir.iterdir()) if d.is_dir()]
+        raise HTTPException(
+            status_code=404,
+            detail=f"导出记录不存在: requested='{report_name}', available on {date}: {available}"
+        )
+
+    try:
+        logger.info(f"[export-download] 开始打包ZIP: export_dir={export_dir}")
+        files = list(export_dir.iterdir())
+        logger.info(f"[export-download] 目录内文件: {[f.name for f in files]}")
+        zip_buffer = BytesIO()
+        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+            for file_path in sorted(export_dir.iterdir()):
+                if file_path.is_file():
+                    safe_name = _safe_zip_name(file_path.name)
+                    logger.info(f"[export-download] 添加文件到ZIP: {file_path.name} -> {safe_name}")
+                    # 用 writestr 代替 write，避免文件系统路径编码问题
+                    zf.writestr(safe_name, file_path.read_bytes())
+
+        zip_buffer.seek(0)
+        safe_name = _safe_filename(report_name)
+        logger.info(f"[export-download] ZIP打包成功，大小={zip_buffer.getbuffer().nbytes} bytes")
+        return StreamingResponse(
+            zip_buffer,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}.zip"'},
+        )
+    except Exception as e:
+        logger.error(f"ZIP 打包失败: export_dir={export_dir}, error={str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"ZIP打包失败: {str(e)}")
+
+
+@router.get("/export-download-file")
+async def download_export_single_file(date: str, report_name: str, filename: str):
+    """下载导出文件夹中的单个文件"""
+    export_dir = _resolve_export_dir(date, report_name)
+    file_path = export_dir / filename
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    return FileResponse(
+        path=str(file_path),
+        filename=filename,
+    )

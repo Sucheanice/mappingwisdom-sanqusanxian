@@ -1,110 +1,93 @@
-# 注意: QGIS 空间分析无法容器化，需要在宿主机本地运行。
-# 本文件仅配置可容器化的基础设施: MySQL / backend (不含QGIS) / frontend / Traefik。
-# 部署时 QGIS 分析模块作为宿主机独立进程运行。
+
+# ========================================
+# 三调冲突检测系统 - Docker 部署
+# ========================================
 
 services:
 
-  mysql:
-    image: mysql:8.0
-    restart: always
-    healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u${MYSQL_USER}", "-p${MYSQL_PASSWORD}"]
-      interval: 10s
-      retries: 5
-      start_period: 30s
-      timeout: 10s
-    volumes:
-      - app-db-data:/var/lib/mysql
-    env_file:
-      - .env
-    environment:
-      - MYSQL_ROOT_PASSWORD=${MYSQL_PASSWORD?Variable not set}
-      - MYSQL_DATABASE=${MYSQL_DB}
-      - TZ=Asia/Shanghai
-    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
-
   backend:
-    image: '${DOCKER_IMAGE_BACKEND?Variable not set}:${TAG-latest}'
-    restart: always
-    networks:
-      - traefik-public
-      - default
-    depends_on:
-      mysql:
-        condition: service_healthy
-    env_file:
-      - .env
-    environment:
-      - DOMAIN=${DOMAIN}
-      - FRONTEND_HOST=${FRONTEND_HOST?Variable not set}
-      - ENVIRONMENT=${ENVIRONMENT}
-      - BACKEND_CORS_ORIGINS=${BACKEND_CORS_ORIGINS}
-      - SECRET_KEY=${SECRET_KEY?Variable not set}
-      - FIRST_SUPERUSER=${FIRST_SUPERUSER?Variable not set}
-      - FIRST_SUPERUSER_PASSWORD=${FIRST_SUPERUSER_PASSWORD?Variable not set}
-      - MYSQL_SERVER=mysql
-      - MYSQL_PORT=3306
-      - MYSQL_USER=${MYSQL_USER}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD?Variable not set}
-      - MYSQL_DB=${MYSQL_DB}
-      - SENTRY_DSN=${SENTRY_DSN}
-
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/utils/health-check/"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
     build:
       context: ./backend
-    labels:
-      - traefik.enable=true
-      - traefik.docker.network=traefik-public
-      - traefik.constraint-label=traefik-public
+      dockerfile: Dockerfile
 
-      - traefik.http.services.${STACK_NAME?Variable not set}-backend.loadbalancer.server.port=8000
+    restart: always
 
-      - traefik.http.routers.${STACK_NAME?Variable not set}-backend-http.rule=Host(`api.${DOMAIN?Variable not set}`)
-      - traefik.http.routers.${STACK_NAME?Variable not set}-backend-http.entrypoints=http
+    ports:
+      - "8002:8000"
 
-      - traefik.http.routers.${STACK_NAME?Variable not set}-backend-https.rule=Host(`api.${DOMAIN?Variable not set}`)
-      - traefik.http.routers.${STACK_NAME?Variable not set}-backend-https.entrypoints=https
-      - traefik.http.routers.${STACK_NAME?Variable not set}-backend-https.tls=true
-      - traefik.http.routers.${STACK_NAME?Variable not set}-backend-https.tls.certresolver=le
+    environment:
+      - DOMAIN=${DOMAIN:-10.62.11.15}
+      - FRONTEND_HOST=${FRONTEND_HOST:-http://10.62.11.15:8092}
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - BACKEND_CORS_ORIGINS=${BACKEND_CORS_ORIGINS:-http://10.62.11.15:8092}
+      - SECRET_KEY=${SECRET_KEY:-changeme}
 
-      - traefik.http.routers.${STACK_NAME?Variable not set}-backend-http.middlewares=https-redirect
+      # LLM AI 配置
+      - LM_STUDIO_BASE_URL=${LM_STUDIO_BASE_URL:-http://10.62.111.200:1234/v1}
+      - LM_STUDIO_MODEL=${LM_STUDIO_MODEL:-qwen/qwen3.5-9b}
+
+
+      # QGIS
+      - QGIS_INSTALL_PATH=/usr
+      - QT_QPA_PLATFORM=offscreen
+      - PYTHONPATH=/usr/share/qgis/python
+
+      # GDAL / PROJ
+      - GDAL_DATA=/usr/share/gdal
+      - PROJ_LIB=/usr/share/proj
+
+      # 输出目录
+      - OUTPUTS_DIR=/app/outputs
+      - EXPORTS_DIR=/app/exports
+
+    volumes:
+      # QGIS 挂载
+      - /usr/lib/qgis:/usr/lib/qgis:ro
+      - /usr/share/qgis:/usr/share/qgis:ro
+      - /usr/share/gdal:/usr/share/gdal:ro
+      - /usr/share/proj:/usr/share/proj:ro
+      - /usr/lib/python3/dist-packages/qgis:/usr/lib/python3/dist-packages/qgis:ro
+
+      # 项目数据
+      - ./backend/outputs:/app/outputs
+      - ./backend/exports:/app/exports
+      - ./backend/data:/app/data
+
+    working_dir: /app
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+    networks:
+      - app-network
 
   frontend:
-    image: '${DOCKER_IMAGE_FRONTEND?Variable not set}:${TAG-latest}'
-    restart: always
-    networks:
-      - traefik-public
-      - default
     build:
-      context: ./frontend
-      args:
-        - VITE_API_URL=https://api.${DOMAIN?Variable not set}
-        - NODE_ENV=production
-    labels:
-      - traefik.enable=true
-      - traefik.docker.network=traefik-public
-      - traefik.constraint-label=traefik-public
+      context: .
+      dockerfile: ./docker/Dockerfile.nginx
 
-      - traefik.http.services.${STACK_NAME?Variable not set}-frontend.loadbalancer.server.port=80
+    restart: always
 
-      - traefik.http.routers.${STACK_NAME?Variable not set}-frontend-http.rule=Host(`dashboard.${DOMAIN?Variable not set}`)
-      - traefik.http.routers.${STACK_NAME?Variable not set}-frontend-http.entrypoints=http
+    ports:
+      - "8092:80"
 
-      - traefik.http.routers.${STACK_NAME?Variable not set}-frontend-https.rule=Host(`dashboard.${DOMAIN?Variable not set}`)
-      - traefik.http.routers.${STACK_NAME?Variable not set}-frontend-https.entrypoints=https
-      - traefik.http.routers.${STACK_NAME?Variable not set}-frontend-https.tls=true
-      - traefik.http.routers.${STACK_NAME?Variable not set}-frontend-https.tls.certresolver=le
+    depends_on:
+      - backend
 
-      - traefik.http.routers.${STACK_NAME?Variable not set}-frontend-http.middlewares=https-redirect
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
-volumes:
-  app-db-data:
+    networks:
+      - app-network
 
 networks:
-  traefik-public:
-    external: true
+  app-network:
+    driver: bridge
+

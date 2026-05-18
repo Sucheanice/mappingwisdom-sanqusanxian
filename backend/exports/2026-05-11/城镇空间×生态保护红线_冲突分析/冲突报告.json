@@ -1,0 +1,72 @@
+{
+  "report_title": "三区三线冲突检测分析报告",
+  "generated_at": "1778477862.0154521",
+  "analysis_type": "conflict_detect",
+  "chapter_1_project_overview": {
+    "analysis_date": "2026-05-11T14:19:01.185632",
+    "data_sources": [
+      "城镇空间",
+      "生态保护红线"
+    ],
+    "target_layers": [],
+    "detection_purpose": "冲突检测",
+    "coordinate_system": "EPSG:4326 (CGCS2000)"
+  },
+  "chapter_2_methods": {
+    "technical_route": "数据预处理 → 空间叠加相交分析(Intersection) → 冲突图斑生成 → 面积计算 → 合规判定",
+    "algorithms_used": [
+      "intersection"
+    ],
+    "software": "QGIS Python API + geopandas",
+    "area_calculation": "pyproj 测地面积计算"
+  },
+  "chapter_3_conflict_results": {
+    "summary_table": [
+      {
+        "filename": "union_20260511_141809.shp",
+        "conflict_count": 6,
+        "total_area_sqkm": 353.966631,
+        "total_area_hectare": 35396.6631,
+        "total_area_mu": 530949.95
+      }
+    ],
+    "details": [
+      {
+        "filename": "union_20260511_141809.shp",
+        "feature_count": 6,
+        "polygon_count": 6,
+        "total_area_sqkm": 353.966631,
+        "total_area_hectare": 35396.6631,
+        "total_area_mu": 530949.95,
+        "status": "conflict",
+        "largest_feature_sqkm": 159.396106,
+        "smallest_feature_sqkm": 3.214717
+      }
+    ]
+  },
+  "chapter_4_conflict_classification": {
+    "management_boundary_conflicts": [
+      {
+        "filename": "union_20260511_141809.shp",
+        "conflict_type": "管理边界冲突（空间重叠）",
+        "coordinated_possible": false
+      }
+    ],
+    "total_classified": 1
+  },
+  "chapter_5_compliance_conclusion": {
+    "overall_result": "不通过",
+    "conclusions": [
+      {
+        "item": "三区三线管控",
+        "result": "不通过",
+        "detail": "存在 1 处冲突，总面积 353.9666 km²"
+      }
+    ]
+  },
+  "chapter_6_recommendations": [
+    "建议对冲突斑块进行现场核实",
+    "零星破碎斑块可通过微调优化减少冲突",
+    "刚性冲突区域建议调整项目选址方案"
+  ]
+}
