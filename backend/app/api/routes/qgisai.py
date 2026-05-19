@@ -43,22 +43,30 @@ router = APIRouter()
 
 
 def get_qgis_install_path():
-    """获取QGIS安装路径（跨平台）"""
+    """获取QGIS安装路径（跨平台，自动检测）"""
     system = platform.system()
 
     if system == "Windows":
-        # Windows默认路径
+        # Windows: 常见 QGIS 安装路径，按版本从新到旧排序
         possible_paths = [
             r"E:\Program Files\QGIS 3.44.9",
+            r"E:\Program Files\QGIS 3.40.0",
+            r"C:\Program Files\QGIS 3.44.9",
+            r"C:\Program Files\QGIS 3.40.0",
             r"C:\Program Files\QGIS 3.34.0",
             r"C:\Program Files\QGIS 3.28.0",
+            r"C:\Program Files\QGIS 3.22.0",
             r"C:\Program Files (x86)\QGIS 3.34.0",
-            r"C:\OSGeo4W64\apps\qgis"
+            r"C:\OSGeo4W64\apps\qgis",
+            r"C:\OSGeo4W\apps\qgis",
         ]
         for path in possible_paths:
             if os.path.exists(path):
+                logger.info(f"[qgis] 找到 QGIS 安装路径: {path}")
                 return path
-        return r"C:\Program Files\QGIS 3.34.0"  # 默认值
+        # 如果都没找到，返回第一个作为默认值（代码会进一步验证）
+        logger.warning(f"[qgis] 未找到任何 QGIS 安装路径，使用默认值")
+        return r"E:\Program Files\QGIS 3.44.9"
 
     elif system == "Linux":
         # Linux常见路径
@@ -70,6 +78,7 @@ def get_qgis_install_path():
         ]
         for path in possible_paths:
             if os.path.exists(path):
+                logger.info(f"[qgis] 找到 QGIS 安装路径: {path}")
                 return path
         return "/usr"  # 默认值
 
@@ -79,7 +88,15 @@ def get_qgis_install_path():
     else:
         return "/usr"  # 默认值
 
-QGIS_INSTALL_PATH = os.getenv("QGIS_INSTALL_PATH", get_qgis_install_path())
+# 优先使用环境变量，但如果路径无效则自动检测
+_env_path = os.getenv("QGIS_INSTALL_PATH")
+if _env_path and Path(_env_path).exists():
+    QGIS_INSTALL_PATH = _env_path
+    logger.info(f"[qgis] 使用环境变量配置的 QGIS 路径: {QGIS_INSTALL_PATH}")
+else:
+    # 自动检测有效的 QGIS 安装路径
+    QGIS_INSTALL_PATH = get_qgis_install_path()
+    logger.info(f"[qgis] 自动检测到 QGIS 路径: {QGIS_INSTALL_PATH}")
 
 # 空间分析结果输出目录
 OUTPUTS_DIR = Path(os.getenv("OUTPUTS_DIR", "outputs"))
@@ -92,13 +109,23 @@ init_db()
 
 def build_qgis_code():
     """构建 QGIS 内联处理代码（扁平结构，避免脚本文件 segfault）"""
+    system = platform.system()
+
+    if system == "Windows":
+        python_path = os.path.join(QGIS_INSTALL_PATH, "apps", "qgis-ltr", "python")
+        plugins_path = os.path.join(python_path, "plugins")
+    else:
+        # Linux/macOS: python3-qgis 安装在系统路径
+        python_path = "/usr/lib/python3/dist-packages"
+        plugins_path = "/usr/lib/qgis/plugins"
+
     qgis_base = QGIS_INSTALL_PATH.replace("\\", "/")
     return f'''
 import sys, os, json
 
+python_path = r"{python_path}"
+plugins_path = r"{plugins_path}"
 qgis_base = r"{qgis_base}"
-python_path = os.path.join(qgis_base, "apps", "qgis-ltr", "python")
-plugins_path = os.path.join(python_path, "plugins")
 sys.path.insert(0, python_path)
 sys.path.insert(0, plugins_path)
 
@@ -253,26 +280,55 @@ task_status = {}
 
 
 def get_qgis_python():
-    """获取 QGIS 自带的 Python 解释器路径"""
-    candidates = [
-        Path(QGIS_INSTALL_PATH) / "apps" / "Python312" / "python.exe",
-        Path(QGIS_INSTALL_PATH) / "bin" / "python.exe",
-        Path(QGIS_INSTALL_PATH) / "apps" / "Python39" / "python.exe",
-    ]
-    for p in candidates:
-        if p.exists():
-            return str(p)
-    return str(candidates[0])
+    """获取 QGIS 子进程 Python 解释器路径（跨平台）"""
+    system = platform.system()
+
+    if system == "Windows":
+        candidates = [
+            Path(QGIS_INSTALL_PATH) / "apps" / "Python312" / "python.exe",
+            Path(QGIS_INSTALL_PATH) / "bin" / "python.exe",
+            Path(QGIS_INSTALL_PATH) / "apps" / "Python39" / "python.exe",
+        ]
+        for p in candidates:
+            if p.exists():
+                logger.info(f"[qgis] 找到 QGIS Python: {p}")
+                return str(p)
+        logger.warning(f"[qgis] 未找到 QGIS Python，使用默认: {candidates[0]}")
+        return str(candidates[0])
+
+    elif system == "Linux":
+        # Ubuntu/Debian: python3-qgis 绑定到系统 python3
+        if Path("/usr/bin/python3").exists():
+            return "/usr/bin/python3"
+        return "python3"
+
+    else:  # macOS / others
+        return "python3"
 
 
 def get_qgis_env():
-    """获取 QGIS 子进程所需的环境变量"""
+    """获取 QGIS 子进程所需的环境变量（跨平台）"""
     env = os.environ.copy()
-    path_sep = ";" if platform.system() == "Windows" else ":"
-    qgis_bin_path = str(Path(QGIS_INSTALL_PATH) / "bin")
-    qgis_python_path = f"{QGIS_INSTALL_PATH}/apps/qgis-ltr/python"
-    env['PATH'] = f"{qgis_bin_path}{path_sep}{env.get('PATH', '')}"
-    env['PYTHONPATH'] = f"{qgis_python_path}{path_sep}{env.get('PYTHONPATH', '')}"
+    system = platform.system()
+
+    if system == "Windows":
+        path_sep = ";"
+        qgis_bin_path = str(Path(QGIS_INSTALL_PATH) / "bin")
+        qgis_python_path = f"{QGIS_INSTALL_PATH}/apps/qgis-ltr/python"
+        qgis_plugins_path = f"{QGIS_INSTALL_PATH}/apps/qgis-ltr/plugins"
+        env['PATH'] = f"{qgis_bin_path}{path_sep}{env.get('PATH', '')}"
+        env['PYTHONPATH'] = f"{qgis_python_path}{path_sep}{env.get('PYTHONPATH', '')}"
+        env['QGIS_PLUGIN_PATH'] = qgis_plugins_path
+        env['QT_QPA_PLATFORM'] = "offscreen"
+
+    elif system == "Linux":
+        path_sep = ":"
+        qgis_python_path = "/usr/lib/python3/dist-packages"
+        env['PYTHONPATH'] = f"{qgis_python_path}{path_sep}{env.get('PYTHONPATH', '')}"
+        env['QT_QPA_PLATFORM'] = "offscreen"
+        if Path("/usr/lib/qgis").exists():
+            env['QGIS_PLUGIN_PATH'] = "/usr/lib/qgis"
+
     return env
 
 
@@ -325,7 +381,10 @@ async def _execute_qgis(task_params: Dict[str, Any]) -> Dict[str, Any]:
         try:
             import geopandas as gpd
             gdf = gpd.read_file(output_path_str)
-            logger.info(f"[qgis] 输出验证通过: {output_path.name}, {len(gdf)} 要素, {len(gdf.columns)} 字段")
+            feature_count = len(gdf)
+            logger.info(f"[qgis] 输出验证通过: {output_path.name}, {feature_count} 要素, {len(gdf.columns)} 字段")
+            # 将 feature_count 添加到返回结果中
+            result["feature_count"] = feature_count
         except Exception as e:
             logger.warning(f"[qgis] 输出文件无法读取，清理损坏文件: {output_path_str}: {e}")
             for f in output_path.parent.glob(f"{output_path.stem}.*"):
@@ -617,11 +676,10 @@ def _write_batch_meta(batch_id: str, run_type: str, filenames: list[str]):
     logger.info(f"[batch] 写入批次元数据: {batch_id} ({len(meta['filenames'])} 文件)")
 
 
-@router.get("/results", response_model=list[AnalysisBatchGroup])
+@router.get("/results")
 async def list_analysis_results():
     """获取空间分析结果文件列表，并自动清理过期文件"""
     try:
-        # 每次获取列表时自动清理
         await cleanup_old_results()
 
         existing_files: dict[str, tuple[int, str]] = {}
@@ -631,7 +689,7 @@ async def list_analysis_results():
                     stat = file_path.stat()
                     existing_files[file_path.name] = (stat.st_size, str(stat.st_mtime))
 
-        groups: list[AnalysisBatchGroup] = []
+        groups: list[dict] = []
         grouped_filenames: set[str] = set()
         from datetime import datetime as dt_module
 
@@ -644,13 +702,16 @@ async def list_analysis_results():
                 except Exception:
                     continue
 
-                batch_files_list: list[AnalysisResult] = []
+                batch_files_list: list[dict] = []
                 for fn in meta.get("filenames", []):
                     if fn in existing_files:
                         size, mtime = existing_files[fn]
-                        batch_files_list.append(AnalysisResult(
-                            filename=fn, size=size, modified_time=mtime, layer_type="analysis_result"
-                        ))
+                        batch_files_list.append({
+                            "filename": fn,
+                            "size": size,
+                            "modified_time": mtime,
+                            "layer_type": "analysis_result"
+                        })
                         grouped_filenames.add(fn)
 
                 if batch_files_list:
@@ -662,40 +723,45 @@ async def list_analysis_results():
                         label = f"{ts.strftime('%Y-%m-%d %H:%M')} {run_type}"
                     except Exception:
                         label = f"{batch_id} {run_type}"
-                    groups.append(AnalysisBatchGroup(
-                        batch_id=batch_id,
-                        run_type=run_type,
-                        label=label,
-                        timestamp=ts_raw,
-                        files=batch_files_list,
-                    ))
+                    groups.append({
+                        "batch_id": batch_id,
+                        "run_type": run_type,
+                        "label": label,
+                        "timestamp": ts_raw,
+                        "files": batch_files_list,
+                    })
                 else:
                     try:
                         meta_path.unlink()
                     except Exception:
                         pass
 
-        orphan_files: list[AnalysisResult] = []
+        orphan_files: list[dict] = []
         for fn in existing_files:
             if fn not in grouped_filenames:
                 size, mtime = existing_files[fn]
-                orphan_files.append(AnalysisResult(
-                    filename=fn, size=size, modified_time=mtime, layer_type="analysis_result"
-                ))
+                orphan_files.append({
+                    "filename": fn,
+                    "size": size,
+                    "modified_time": mtime,
+                    "layer_type": "analysis_result"
+                })
 
         if orphan_files:
-            orphan_files.sort(key=lambda x: x.modified_time, reverse=True)
-            groups.append(AnalysisBatchGroup(
-                batch_id="orphan",
-                run_type="未分组",
-                label="未分组结果",
-                timestamp="",
-                files=orphan_files,
-            ))
+            orphan_files.sort(key=lambda x: x["modified_time"], reverse=True)
+            groups.append({
+                "batch_id": "orphan",
+                "run_type": "未分组",
+                "label": "未分组结果",
+                "timestamp": "",
+                "files": orphan_files,
+            })
 
         return groups
     except Exception as e:
+        import traceback
         logger.error(f"获取分析结果列表失败: {str(e)}")
+        logger.error(f"详细错误: {traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=f"获取结果列表失败: {str(e)}")
 
 
@@ -715,10 +781,10 @@ async def cleanup_old_results():
     # 按修改时间倒序排序
     files.sort(key=lambda x: x[1], reverse=True)
 
-    # 超过最大数量限制的旧文件
-    files_to_delete = files[MAX_RESULTS:]
+    # 超过最大数量限制的旧文件（只保留 Path 对象）
+    files_to_delete = [f for f, mtime in files[MAX_RESULTS:]]
 
-    # 超过 7 天的文件
+    # 超过 7 天的文件（只保留 Path 对象）
     current_time = time.time()
     max_age_seconds = MAX_AGE_DAYS * 24 * 60 * 60
     old_files = [f for f, mtime in files if current_time - mtime > max_age_seconds]
@@ -976,11 +1042,17 @@ async def run_full_cross_detect():
                     output_filename = f"cross_{source}_{target}_{ts}.shp"
                     output_path = str(OUTPUTS_DIR / output_filename)
 
-                    # 使用 geopandas 执行相交分析（替代 QGIS 子进程）
-                    qgis_result = await _gp_intersection(path_a, path_b, output_path)
+                    # 使用 QGIS 执行相交分析
+                    qgis_task_params = {
+                        "task_type": "intersection",
+                        "input_layer": path_a,
+                        "overlay_layer": path_b,
+                        "output_path": output_path,
+                    }
+                    qgis_result = await _execute_qgis(qgis_task_params)
                     pairs_executed += 1
                     
-                    logger.info(f"[full-cross-detect] 相交分析结果: success={qgis_result.get('success')}")
+                    logger.info(f"[full-cross-detect] 相交分析结果: success={qgis_result.get('success')}, feature_count={qgis_result.get('feature_count', 'N/A')}")
 
                     conflict_count = 0
                     conflict_area_sqkm = 0.0
@@ -994,9 +1066,10 @@ async def run_full_cross_detect():
                         if not output_path_shp.exists():
                             reason = "输出文件未生成"
                         else:
-                            gdf = gpd.read_file(output_path_shp)
-                            conflict_count = qgis_result.get("feature_count", len(gdf))
+                            # 优先使用 _execute_qgis 返回的 feature_count
+                            conflict_count = qgis_result.get("feature_count", 0)
                             if conflict_count > 0:
+                                gdf = gpd.read_file(output_path_shp)
                                 if gdf.crs and gdf.crs != 'EPSG:4326':
                                     gdf = gdf.to_crs('EPSG:4326')
                                 geojson = gdf.__geo_interface__
@@ -1006,8 +1079,10 @@ async def run_full_cross_detect():
                                 conflict_area_mu = stats["total_area_mu"]
                                 conflicts_found += 1
                                 status = "conflict"
+                                logger.info(f"[full-cross-detect] 发现 {conflict_count} 个冲突要素，面积: {conflict_area_hectare} ha")
                             else:
                                 status = "ok"
+                                logger.info(f"[full-cross-detect] 无冲突要素")
 
                 except Exception as pair_err:
                     logger.warning(f"全交叉检测配对失败 {pair_name}: {pair_err}")
@@ -1172,7 +1247,7 @@ async def generate_analysis_report(request: AnalysisReportRequest):
         "chapter_2_methods": {
             "technical_route": "数据预处理 → 空间叠加相交分析(Intersection) → 冲突图斑生成 → 面积计算 → 合规判定",
             "algorithms_used": ["intersection"],
-            "software": "QGIS Python API + geopandas",
+            "software": "QGIS Python API",
             "area_calculation": "pyproj 测地面积计算",
         },
         "chapter_3_conflict_results": {
@@ -1373,7 +1448,7 @@ def _build_markdown_report(report: dict) -> str:
     methods = report.get("chapter_2_methods", {})
     lines.append(f"- 技术路线：{methods.get('technical_route', '')}")
     lines.append(f"- 分析算法：{', '.join(methods.get('algorithms_used', ['intersection']))}")
-    lines.append(f"- 分析工具：{methods.get('software', 'QGIS + geopandas')}")
+    lines.append(f"- 分析工具：{methods.get('software', 'QGIS')}")
     lines.append(f"- 面积计算：{methods.get('area_calculation', 'pyproj 测地面积计算')}")
     lines.append("")
     lines.append("## 三、冲突检测结果")
@@ -1586,6 +1661,197 @@ async def download_export_single_file(date: str, report_name: str, filename: str
 
 
 # ============================================================================
+# 路径和 QGIS 诊断接口
+# ============================================================================
+
+@router.get("/debug-paths")
+async def debug_paths():
+    """
+    诊断路径配置和 QGIS 可用性，用于排查服务器部署问题
+    """
+    import os
+    import sys
+    import platform
+    import asyncio
+    import subprocess
+    from pathlib import Path
+
+    result = {
+        "timestamp": __import__("datetime").datetime.now().isoformat(),
+        "config": {},
+        "qgis": {},
+        "data_files": {},
+        "summary": {}
+    }
+
+    # =========================================
+    # 1. 路径配置诊断
+    # =========================================
+    shp_base_dir = Path(os.getenv("SHP_BASE_DIR", "uploads/sanqu"))
+    outputs_dir = Path(os.getenv("OUTPUTS_DIR", "outputs"))
+    qgis_install_path = os.getenv("QGIS_INSTALL_PATH", get_qgis_install_path())
+
+    # 如果是相对路径，转换为绝对路径
+    if not shp_base_dir.is_absolute():
+        shp_base_dir = Path.cwd() / shp_base_dir
+    if not outputs_dir.is_absolute():
+        outputs_dir = Path.cwd() / outputs_dir
+    if not Path(qgis_install_path).is_absolute():
+        qgis_install_path = Path.cwd() / qgis_install_path
+
+    result["config"] = {
+        "SHP_BASE_DIR": str(shp_base_dir),
+        "SHP_BASE_DIR_exists": shp_base_dir.exists(),
+        "SHP_BASE_DIR_is_absolute": shp_base_dir.is_absolute(),
+        "QGIS_INSTALL_PATH": qgis_install_path,
+        "QGIS_INSTALL_PATH_exists": Path(qgis_install_path).exists(),
+        "QGIS_INSTALL_PATH_is_absolute": Path(qgis_install_path).is_absolute(),
+        "current_working_dir": str(Path.cwd()),
+        "OUTPUTS_DIR": str(outputs_dir),
+        "OUTPUTS_DIR_exists": outputs_dir.exists(),
+        "platform": platform.system(),
+        "python_executable": sys.executable,
+    }
+
+    # =========================================
+    # 2. QGIS 可用性诊断（通过 subprocess，与实际分析保持一致）
+    # =========================================
+    qgis_info = {
+        "install_path": qgis_install_path,
+        "install_path_exists": Path(qgis_install_path).exists(),
+    }
+
+    # 通过 subprocess 测试 QGIS（与 _execute_qgis 相同的调用方式）
+    qgis_test_script = """
+import sys
+import os
+sys.path.insert(0, '/usr/share/qgis/python')
+sys.path.insert(0, '/usr/lib/python3/dist-packages')
+os.environ['QT_QPA_PLATFORM'] = 'offscreen'
+os.environ['GDAL_DATA'] = '/usr/share/gdal'
+os.environ['PROJ_LIB'] = '/usr/share/proj'
+
+from qgis.core import Qgis, processing
+from processing.core.Processing import Processing
+Processing.initialize()
+print(f"QGIS_VERSION:{Qgis.QGIS_VERSION}")
+print(f"ALGORITHM_COUNT:{len(Processing.algs())}")
+"""
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", qgis_test_script,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "GDAL_DATA": "/usr/share/gdal", "PROJ_LIB": "/usr/share/proj"}
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        stdout_text = stdout.decode().strip()
+        stderr_text = stderr.decode().strip()
+
+        qgis_info["subprocess_exit_code"] = proc.returncode
+        qgis_info["subprocess_stdout"] = stdout_text
+        qgis_info["subprocess_stderr"] = stderr_text[:500] if stderr_text else ""
+
+        if proc.returncode == 0:
+            qgis_info["qgis_module_importable"] = True
+            for line in stdout_text.splitlines():
+                if line.startswith("QGIS_VERSION:"):
+                    qgis_info["qgis_version"] = line.split(":", 1)[1]
+                elif line.startswith("ALGORITHM_COUNT:"):
+                    qgis_info["algorithm_count"] = int(line.split(":", 1)[1])
+            qgis_info["processing_available"] = True
+            qgis_info["test_result"] = {"success": True, "message": "QGIS subprocess 测试成功"}
+        else:
+            qgis_info["qgis_module_importable"] = False
+            qgis_info["processing_available"] = False
+            qgis_info["test_result"] = {"success": False, "message": f"subprocess 失败 (code {proc.returncode}): {stderr_text[:200]}"}
+    except asyncio.TimeoutError:
+        qgis_info["test_result"] = {"success": False, "message": "QGIS subprocess 超时（30秒）"}
+    except Exception as e:
+        qgis_info["test_result"] = {"success": False, "message": f"subprocess 异常: {str(e)[:200]}"}
+
+    result["qgis"] = qgis_info
+
+    # =========================================
+    # 3. 数据文件诊断
+    # =========================================
+    from .shp import SPACE_MAPPING
+
+    for key, dir_path in SPACE_MAPPING.items():
+        # 尝试解析绝对路径
+        resolved_dir = dir_path
+        if not dir_path.is_absolute():
+            resolved_dir = Path.cwd() / dir_path
+
+        shp_files = []
+        files_readable = False
+        if resolved_dir.exists():
+            shp_files = [f.name for f in resolved_dir.glob("*.shp")]
+            # 测试文件是否可读
+            try:
+                if shp_files:
+                    test_file = resolved_dir / shp_files[0]
+                    with open(test_file, 'rb') as f:
+                        f.read(4)
+                    files_readable = True
+            except Exception as e:
+                files_readable = False
+                qgis_info["file_read_error"] = str(e)
+
+        result["data_files"][key] = {
+            "category_label": CATEGORY_LABELS.get(key, key),
+            "original_path": str(dir_path),
+            "resolved_path": str(resolved_dir),
+            "dir_exists": resolved_dir.exists(),
+            "shp_files": shp_files,
+            "files_readable": files_readable,
+        }
+
+    # =========================================
+    # 4. 综合诊断结果
+    # =========================================
+    issues = []
+    recommendations = []
+
+    # 检查配置问题
+    if not shp_base_dir.exists():
+        issues.append(f"SHP存储目录不存在: {shp_base_dir}")
+        recommendations.append(f"请检查 SHP_BASE_DIR 环境变量配置")
+
+    if not outputs_dir.exists():
+        issues.append(f"输出目录不存在: {outputs_dir}")
+        recommendations.append(f"请检查 OUTPUTS_DIR 环境变量配置")
+
+    # 检查 QGIS 问题
+    qgis_test = qgis_info.get("test_result", {})
+    if not qgis_info.get("qgis_module_importable"):
+        issues.append("QGIS 模块无法导入")
+        recommendations.append("请确保 QGIS 已正确挂载，且路径配置正确")
+    elif not qgis_info.get("processing_available"):
+        issues.append("QGIS Processing 模块不可用")
+        recommendations.append("请检查 QGIS 安装是否完整")
+    elif not qgis_test.get("success"):
+        issues.append(f"QGIS 测试失败: {qgis_test.get('message', '未知错误')}")
+        recommendations.append("请检查 QGIS 路径配置")
+
+    # 检查数据文件问题
+    readable_data_count = sum(1 for v in result["data_files"].values() if v["files_readable"])
+    if readable_data_count == 0:
+        issues.append("所有数据文件均无法读取")
+        recommendations.append("请检查文件权限或路径配置")
+
+    result["summary"] = {
+        "status": "error" if issues else "ok",
+        "issues": issues,
+        "recommendations": recommendations,
+        "readable_data_categories": readable_data_count,
+    }
+
+    return result
+
+
+# ============================================================================
 # AI Agent 对话（方案B：LLM驱动工具调用）
 # ============================================================================
 
@@ -1627,55 +1893,6 @@ AGENT_SYSTEM_PROMPT = """你是一个国土空间规划智能分析助手，负�
 - 用户说"导出报告""导出结果""生成报告""保存报告" → 直接调用 export_report 工具，不要口头说"正在导出"。
 - 用户说"清除数据""清除分析""重新开始" → 直接调用 clear_uploaded_data 工具。
 - 每次最多调用一个工具，等待结果后再继续。回复用中文，简洁直接。"""
-
-
-async def _gp_intersection(path_a: str, path_b: str, output_path: str) -> dict:
-    """使用 geopandas 执行相交分析（替代 QGIS 子进程）"""
-    import geopandas as gpd
-    from shapely.errors import TopologicalError
-    
-    try:
-        gdf_a = gpd.read_file(path_a)
-        gdf_b = gpd.read_file(path_b)
-        
-        # 确保坐标系一致（统一转换为 EPSG:4326）
-        if gdf_a.crs and gdf_a.crs != 'EPSG:4326':
-            try:
-                gdf_a = gdf_a.to_crs('EPSG:4326')
-            except Exception as e:
-                logger.warning(f"图层A坐标系转换失败: {e}")
-        
-        if gdf_b.crs and gdf_b.crs != 'EPSG:4326':
-            try:
-                gdf_b = gdf_b.to_crs('EPSG:4326')
-            except Exception as e:
-                logger.warning(f"图层B坐标系转换失败: {e}")
-        
-        # 执行相交分析
-        try:
-            result_gdf = gpd.overlay(gdf_a, gdf_b, how='intersection', keep_geom_type=True)
-        except TopologicalError as e:
-            logger.warning(f"几何拓扑错误，尝试修复: {e}")
-            # 尝试修复几何拓扑问题
-            gdf_a['geometry'] = gdf_a.geometry.buffer(0)
-            gdf_b['geometry'] = gdf_b.geometry.buffer(0)
-            result_gdf = gpd.overlay(gdf_a, gdf_b, how='intersection', keep_geom_type=True)
-        
-        # 保存结果
-        result_gdf.to_file(output_path, driver='ESRI Shapefile', encoding='utf-8')
-        
-        return {
-            "success": True,
-            "feature_count": len(result_gdf),
-            "message": "相交分析完成"
-        }
-    except Exception as e:
-        logger.error(f"geopandas 相交分析失败: {e}")
-        return {
-            "success": False,
-            "error": str(e),
-            "message": f"相交分析失败: {str(e)[:200]}"
-        }
 
 
 async def _execute_agent_tool(tool_name: str, tool_args: dict) -> str:
@@ -1734,10 +1951,16 @@ async def _execute_agent_tool(tool_name: str, tool_args: dict) -> str:
                     output_filename = f"cross_{source}_{target}_{ts}.shp"
                     output_path = str(OUTPUTS_DIR / output_filename)
                     
-                    # 使用 geopandas 执行相交分析（替代 QGIS 子进程）
-                    qgis_result = await _gp_intersection(path_a, path_b, output_path)
+                    # 使用 QGIS 执行相交分析
+                    qgis_task_params = {
+                        "task_type": "intersection",
+                        "input_layer": path_a,
+                        "overlay_layer": path_b,
+                        "output_path": output_path,
+                    }
+                    qgis_result = await _execute_qgis(qgis_task_params)
                     
-                    logger.info(f"[agent-tool] 相交分析结果: success={qgis_result.get('success')}, count={qgis_result.get('feature_count', 0)}")
+                    logger.info(f"[agent-tool] 相交分析结果: success={qgis_result.get('success')}, feature_count={qgis_result.get('feature_count', 'N/A')}")
 
                     conflict_count = 0
                     conflict_area_hectare = 0.0
@@ -1750,10 +1973,11 @@ async def _execute_agent_tool(tool_name: str, tool_args: dict) -> str:
                         if not output_path_shp.exists():
                             reason = "输出文件未生成"
                         else:
-                            import geopandas as gpd
-                            gdf = gpd.read_file(output_path_shp)
-                            conflict_count = qgis_result.get("feature_count", len(gdf))
+                            # 优先使用 _execute_qgis 返回的 feature_count
+                            conflict_count = qgis_result.get("feature_count", 0)
                             if conflict_count > 0:
+                                import geopandas as gpd
+                                gdf = gpd.read_file(output_path_shp)
                                 if gdf.crs and gdf.crs != 'EPSG:4326':
                                     gdf = gdf.to_crs('EPSG:4326')
                                 geojson = gdf.__geo_interface__
@@ -1762,8 +1986,10 @@ async def _execute_agent_tool(tool_name: str, tool_args: dict) -> str:
                                 conflict_area_mu = stats["total_area_mu"]
                                 conflicts_found += 1
                                 status = "conflict"
+                                logger.info(f"[agent-tool] 发现 {conflict_count} 个冲突要素，面积: {conflict_area_hectare} ha")
                             else:
                                 status = "ok"
+                                logger.info(f"[agent-tool] 无冲突要素")
 
                 except Exception as pair_err:
                     logger.warning(f"全交叉检测配对失败 {pair_name}: {pair_err}")
@@ -1852,8 +2078,14 @@ async def _execute_agent_tool(tool_name: str, tool_args: dict) -> str:
         output_filename = f"pair_{source}_{target}_{ts}.shp"
         output_path = str(OUTPUTS_DIR / output_filename)
 
-        # 使用 geopandas 执行相交分析（替代 QGIS 子进程）
-        qgis_result = await _gp_intersection(path_a, path_b, output_path)
+        # 使用 QGIS 执行相交分析
+        qgis_task_params = {
+            "task_type": "intersection",
+            "input_layer": path_a,
+            "overlay_layer": path_b,
+            "output_path": output_path,
+        }
+        qgis_result = await _execute_qgis(qgis_task_params)
         
         logger.info(f"[agent-tool] 配对分析结果: success={qgis_result.get('success')}")
 
