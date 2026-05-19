@@ -48,6 +48,9 @@ services:
       - /usr/share/proj:/usr/share/proj:ro
       - /usr/lib/python3/dist-packages/qgis:/usr/lib/python3/dist-packages/qgis:ro
 
+      # 系统库挂载（解决 PyQt5/Gtk 依赖）
+      - /usr/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:ro
+
       # 项目数据
       - ./backend/outputs:/app/outputs
       - ./backend/exports:/app/exports
