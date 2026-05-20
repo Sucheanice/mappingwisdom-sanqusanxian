@@ -24,7 +24,7 @@
 
 ```bash
 cd backend
-
+.\venv\Scripts\activate 
 # 必须设置 SHP_BASE_DIR 为上传目录的绝对路径
 SHP_BASE_DIR="E:/工作相关/.../backend/uploads/sanqu" \
 QGIS_INSTALL_PATH="E:/Program Files/QGIS 3.44.9" \
@@ -174,31 +174,64 @@ curl -X POST http://localhost:8001/api/v1/qgis/run-sync \
 
 ## QGIS 调用机制
 
-后端通过 `subprocess` 调用 QGIS 自带的 Python 解释器执行空间分析:
+后端通过 `subprocess` 调用 **与 FastAPI 分离的** QGIS Python 解释器执行空间分析:
 
 ```
-FastAPI → python.exe -c "内联代码" + stdin JSON → QGIS Processing API → 输出 .shp
+FastAPI (venv) → QGIS Python -c "内联代码" + stdin JSON → Processing API → 输出 .shp
 ```
 
 要点:
-- 使用 `-c` 内联代码而非脚本文件 (Windows 上脚本文件会 segfault)
+- 使用 `-c` 内联代码而非脚本文件 (Windows 上脚本文件可能 segfault)
 - 参数通过 `stdin` JSON 传递，避免命令行编码问题
 - 自动处理 GBK 编码和 surrogate 字符
-- spatial_join 的 PREDICATE 参数映射为整数数组 (intersects→[0], contains→[1]...)
+- SHP 转 GeoJSON 统一输出 **EPSG:4326 (WGS84)**，供地图定位
 
-## Docker 说明
+### Windows 与 Linux Docker 的差异
 
-项目包含 `docker-compose.yml` (生产) 和 `docker-compose.override.yml` (开发) 作为基础设施模板。
+| 项目 | Windows 本机 | Linux Docker (`qgis/qgis:release-3_34`) |
+|------|-------------|----------------------------------------|
+| FastAPI | 本机 venv | 容器 `/app/.venv` |
+| QGIS 子进程 Python | `QGIS_INSTALL_PATH/apps/.../python.exe` | `/usr/bin/python3` |
+| PYTHONPATH | `apps/qgis-ltr/python` + plugins | `/usr/share/qgis/python` + `plugins` + `dist-packages` |
+| 环境变量 | `QGIS_INSTALL_PATH` | `QT_QPA_PLATFORM=offscreen`、`QGIS_PREFIX_PATH=/usr` |
 
-**QGIS 无法在 Docker 中运行**。QGIS 是桌面应用程序，其 Python API 依赖图形库 (Qt) 和系统级 GIS 库 (GDAL/GEOS)，不适合标准容器化。当前 QGIS 空间分析功能必须在宿主机本地运行。
+**注意**: 不要用容器内 venv 的 `python3` 测试 QGIS；应使用 `/usr/bin/python3` 或 `backend/scripts/test_qgis_in_docker.sh`。
 
-Docker 可以容器化以下组件:
-- MySQL 数据库 (docker-compose.yml 中 mysql 服务)
-- FastAPI 后端 (不含 QGIS 调用)
-- Vue3 前端 (Nginx 静态服务)
-- Traefik 反向代理
+## Docker 部署（Linux 服务器）
 
-部署时推荐将 QGIS 分析模块作为独立进程在宿主机运行。
+已在 `qgis/qgis` 官方镜像上集成 FastAPI，**QGIS 空间分析与 AI 全交叉检测可在容器内运行**。
+
+### 一键启动
+
+```bash
+# 复制环境配置（仓库内已含 .env.server 测试配置，可按需修改）
+cp .env.server .env   # 或 docker compose 直接引用环境变量
+
+# 构建并启动（改 backend 代码后需 rebuild）
+docker compose build
+docker compose up -d
+
+# 前端 http://<服务器IP>:8092  后端 API http://<服务器IP>:8002/docs
+```
+
+### 部署前自检
+
+```bash
+docker compose exec backend bash /app/scripts/test_qgis_in_docker.sh
+curl -s http://localhost:8002/api/v1/qgisai/debug-paths | python3 -m json.tool | head -40
+```
+
+### 数据卷
+
+`docker-compose.yml` 挂载 `uploads`、`outputs`、`exports`、`data`。仓库内已包含测试 SHP 与示例导出结果，clone 后可直接体验。
+
+### 修改代码后
+
+应用代码在镜像构建时 `COPY` 进镜像，修改 `backend/app` 后需:
+
+```bash
+docker compose build backend && docker compose up -d backend
+```
 
 ## 项目结构
 
@@ -214,11 +247,12 @@ mappingwisdom-sanqusanxian/
 ├── backend/                   FastAPI 后端
 │   ├── app/api/routes/
 │   │   ├── shp.py            SHP 文件管理
-│   │   └── qgis.py           QGIS 空间分析引擎
+│   │   ├── qgis.py           QGIS 空间分析引擎
+│   │   └── qgisai.py         AI Agent + 全交叉检测
 │   ├── uploads/sanqu/        测试数据 (6 分类)
 │   └── outputs/              分析结果输出
-├── docker-compose.yml        生产 Docker 配置
-├── docker-compose.override.yml  开发 Docker 覆盖
-├── task20260503.md           迁移任务与测试记录
+├── docker-compose.yml        Docker 部署（backend + nginx 前端）
+├── .env.server               服务器测试环境变量示例
+├── docker/Dockerfile.nginx   前端静态资源镜像
 └── README.md
 ```

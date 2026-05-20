@@ -35,7 +35,6 @@ async def chat(request: ChatRequest):
             "model": settings.LM_STUDIO_MODEL,
             "messages": messages,
             "temperature": 0.3,
-            "max_tokens": -1,
         }
 
         async with httpx.AsyncClient(timeout=120.0) as client:
@@ -89,7 +88,6 @@ async def generate_report_narrative(request: ReportNarrativeRequest):
             "model": settings.LM_STUDIO_MODEL,
             "messages": messages,
             "temperature": 0.3,
-            "max_tokens": -1,
         }
 
         async with httpx.AsyncClient(timeout=120.0) as client:

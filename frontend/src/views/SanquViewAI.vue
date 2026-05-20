@@ -207,6 +207,8 @@ interface Category {
 interface LayerInfo {
   id: string; name: string; filename: string; category: string; color: string
   visible: boolean; featureCount: number; sourceId: string; fillId: string; lineId: string
+  bounds?: [number, number, number, number]
+  cachedGeojson?: GeoJSON.FeatureCollection
 }
 interface AnalysisFile {
   filename: string; size: number; modifiedTime: string; loaded: boolean; visible: boolean; featureCount?: number
@@ -377,24 +379,62 @@ function switchBasemap(value: string) {
   if (src) src.setTiles([BASEMAP_TILES[value]])
 }
 
-function fitGeoJsonBounds(geojson: any) {
-  if (!geojson.features?.length) return
+function extendCoordToBounds(bounds: maplibregl.LngLatBounds, c: number[]) {
+  if (!c || c.length < 2 || !Number.isFinite(c[0]) || !Number.isFinite(c[1])) return
+  bounds.extend([c[0], c[1]])
+}
+
+function extendGeometryToBounds(bounds: maplibregl.LngLatBounds, geometry: GeoJSON.Geometry | undefined) {
+  if (!geometry) return
+  if (geometry.type === "GeometryCollection") {
+    geometry.geometries.forEach((g) => extendGeometryToBounds(bounds, g))
+    return
+  }
+  const coords = (geometry as GeoJSON.Point | GeoJSON.LineString | GeoJSON.Polygon).coordinates as any
+  if (!coords) return
+  switch (geometry.type) {
+    case "Point":
+      extendCoordToBounds(bounds, coords)
+      break
+    case "MultiPoint":
+    case "LineString":
+      coords.forEach((c: number[]) => extendCoordToBounds(bounds, c))
+      break
+    case "MultiLineString":
+      coords.forEach((line: number[][]) => line.forEach((c) => extendCoordToBounds(bounds, c)))
+      break
+    case "Polygon":
+      if (coords[0]) coords[0].forEach((c: number[]) => extendCoordToBounds(bounds, c))
+      break
+    case "MultiPolygon":
+      coords.forEach((poly: number[][][]) => {
+        if (poly?.[0]) poly[0].forEach((c: number[]) => extendCoordToBounds(bounds, c))
+      })
+      break
+  }
+}
+
+function computeGeoJsonBounds(geojson: GeoJSON.FeatureCollection): [number, number, number, number] | null {
   const bounds = new maplibregl.LngLatBounds()
-  geojson.features.forEach((f: any) => {
-    const coords = f.geometry?.coordinates
-    if (!coords) return
-    let flat: number[][] = []
-    if (f.geometry.type === "Polygon") flat = coords[0]
-    else if (f.geometry.type === "MultiPolygon") {
-      for (const poly of coords) {
-        if (poly?.[0]) poly[0].forEach((c: number[]) => bounds.extend(c as [number, number]))
-      }
-      return
-    } else if (f.geometry.type === "LineString") flat = coords
-    else if (f.geometry.type === "Point") flat = [coords]
-    if (flat) flat.forEach((c) => bounds.extend(c as [number, number]))
-  })
-  if (!bounds.isEmpty()) map.fitBounds(bounds, { padding: 40, maxZoom: 12 })
+  geojson.features?.forEach((f) => extendGeometryToBounds(bounds, f.geometry))
+  if (bounds.isEmpty()) return null
+  const sw = bounds.getSouthWest()
+  const ne = bounds.getNorthEast()
+  return [sw.lng, sw.lat, ne.lng, ne.lat]
+}
+
+function fitGeoJsonBounds(geojson: GeoJSON.FeatureCollection): boolean {
+  if (!map || !geojson.features?.length) return false
+  const bounds = new maplibregl.LngLatBounds()
+  geojson.features.forEach((f) => extendGeometryToBounds(bounds, f.geometry))
+  if (bounds.isEmpty()) return false
+  try {
+    map.fitBounds(bounds, { padding: 40, maxZoom: 12 })
+    return true
+  } catch (err) {
+    console.error("fitBounds failed:", err)
+    return false
+  }
 }
 
 function ensureMap(): maplibregl.Map {
@@ -479,13 +519,33 @@ function removeLayer(layer: LayerInfo) {
   }
 }
 
-function zoomToLayer(layer: LayerInfo) {
+async function zoomToLayer(layer: LayerInfo) {
   if (!map) return
-  const source = map.getSource(layer.sourceId) as any
-  if (!source) { ElMessage.warning("图层数据未找到"); return }
-  const data = source._data || (map as any).style.sourceCaches?.[layer.sourceId]?._source?.data
-  if (!data?.features?.length) { ElMessage.warning("无法定位"); return }
-  fitGeoJsonBounds(data)
+  try {
+    if (layer.bounds) {
+      map.fitBounds(layer.bounds, { padding: 40, maxZoom: 12 })
+      return
+    }
+    if (layer.cachedGeojson?.features?.length) {
+      if (fitGeoJsonBounds(layer.cachedGeojson)) return
+      ElMessage.warning("无法定位：坐标范围无效")
+      return
+    }
+    const res = await shpApi.getGeoJson(layer.filename, layer.category)
+    const geojson = res.data as GeoJSON.FeatureCollection
+    if (!geojson?.features?.length) {
+      ElMessage.warning("无法定位：该图层没有要素")
+      return
+    }
+    layer.cachedGeojson = geojson
+    layer.bounds = computeGeoJsonBounds(geojson) ?? undefined
+    if (fitGeoJsonBounds(geojson)) return
+    ElMessage.warning("无法定位：坐标范围无效")
+  } catch (err: any) {
+    console.error("zoomToLayer failed:", err)
+    const detail = err?.response?.data?.detail
+    ElMessage.warning(typeof detail === "string" ? `无法定位：${detail}` : "无法定位")
+  }
 }
 
 async function zoomToResult(filename: string) {
@@ -497,12 +557,19 @@ async function zoomToResult(filename: string) {
     rl = resultLayerMap.get(filename)
   }
   if (!rl) { ElMessage.warning("文件加载失败"); return }
-  const source = map.getSource(rl.sourceId) as any
-  const data = source?._data || (map as any).style.sourceCaches?.[rl.sourceId]?._source?.data
-  if (!data?.features?.length) { ElMessage.warning("无法定位"); return }
-  const file = availableResults.find(f => f.filename === filename)
-  if (file) { file.loaded = true; file.visible = true }
-  fitGeoJsonBounds(data)
+  try {
+    const res = await qgisApi.getResultGeoJson(filename)
+    const geojson = res.data
+    if (geojson?.features?.length) {
+      const file = availableResults.find(f => f.filename === filename)
+      if (file) { file.loaded = true; file.visible = true }
+      fitGeoJsonBounds(geojson)
+    } else {
+      ElMessage.warning("无法定位：该结果没有要素")
+    }
+  } catch {
+    ElMessage.warning("无法定位")
+  }
 }
 
 async function loadGeoJsonToMap(filename: string, category: string, color: string, displayName?: string): Promise<LayerInfo> {
@@ -519,10 +586,13 @@ async function loadGeoJsonToMap(filename: string, category: string, color: strin
   m.addLayer({ id: fillId, type: "fill", source: sourceId, paint: { "fill-color": color, "fill-opacity": 0.25 } })
   m.addLayer({ id: lineId, type: "line", source: sourceId, paint: { "line-color": color, "line-width": 1.5 } })
   fitGeoJsonBounds(geojson)
+  const bounds = computeGeoJsonBounds(geojson)
 
   return {
     id: sourceId, name: displayName || filename, filename, category, color, visible: true,
     featureCount: geojson.features?.length || 0, sourceId, fillId, lineId,
+    bounds: bounds ?? undefined,
+    cachedGeojson: geojson,
   }
 }
 

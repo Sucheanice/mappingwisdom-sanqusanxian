@@ -115,9 +115,10 @@ def build_qgis_code():
         python_path = os.path.join(QGIS_INSTALL_PATH, "apps", "qgis-ltr", "python")
         plugins_path = os.path.join(python_path, "plugins")
     else:
-        # Linux/macOS: python3-qgis 安装在系统路径
-        python_path = "/usr/lib/python3/dist-packages"
-        plugins_path = "/usr/lib/qgis/plugins"
+        # Linux/Docker: QGIS 官方镜像中 processing 模块在 /usr/share/qgis/python/plugins
+        # 需要同时包含多个路径以确保找到所有模块
+        python_path = "/usr/share/qgis/python:/usr/lib/python3/dist-packages"
+        plugins_path = "/usr/share/qgis/python/plugins:/usr/lib/qgis/plugins"
 
     qgis_base = QGIS_INSTALL_PATH.replace("\\", "/")
     return f'''
@@ -125,9 +126,28 @@ import sys, os, json
 
 python_path = r"{python_path}"
 plugins_path = r"{plugins_path}"
-qgis_base = r"{qgis_base}"
-sys.path.insert(0, python_path)
-sys.path.insert(0, plugins_path)
+configured_base = r"{qgis_base}"
+
+# 自动检测 QGIS prefix path（与诊断脚本保持一致）
+qgis_base = configured_base
+for candidate in ['/usr', '/opt/qgis', '/usr/local/qgis']:
+    lib_dir = os.path.join(candidate, 'lib')
+    try:
+        if os.path.isdir(lib_dir) and any(f.startswith('libqgis') for f in os.listdir(lib_dir) if os.path.isfile(os.path.join(lib_dir, f))):
+            qgis_base = candidate
+            break
+    except OSError:
+        continue
+
+# 处理多路径（Linux/Docker 中可能用冒号分隔）
+for p in python_path.split(":"):
+    p = p.strip()
+    if p and p not in sys.path:
+        sys.path.insert(0, p)
+for p in plugins_path.split(":"):
+    p = p.strip()
+    if p and p not in sys.path:
+        sys.path.insert(0, p)
 
 from qgis.core import QgsApplication, QgsProcessingContext, QgsProcessingFeedback
 from processing.core.Processing import Processing
@@ -323,11 +343,19 @@ def get_qgis_env():
 
     elif system == "Linux":
         path_sep = ":"
-        qgis_python_path = "/usr/lib/python3/dist-packages"
-        env['PYTHONPATH'] = f"{qgis_python_path}{path_sep}{env.get('PYTHONPATH', '')}"
+        qgis_python_paths = "/usr/share/qgis/python:/usr/lib/python3/dist-packages"
+        qgis_plugin_paths = "/usr/share/qgis/python/plugins:/usr/lib/qgis/plugins:/usr/lib/qgis"
+        env['PYTHONPATH'] = f"{qgis_python_paths}{path_sep}{env.get('PYTHONPATH', '')}"
         env['QT_QPA_PLATFORM'] = "offscreen"
-        if Path("/usr/lib/qgis").exists():
-            env['QGIS_PLUGIN_PATH'] = "/usr/lib/qgis"
+        env['XDG_RUNTIME_DIR'] = "/tmp/runtime-root"
+        env['QGIS_PREFIX_PATH'] = "/usr"
+        env['GDAL_DATA'] = "/usr/share/gdal"
+        env['PROJ_LIB'] = "/usr/share/proj"
+        existing_plugin = env.get('QGIS_PLUGIN_PATH', '')
+        env['QGIS_PLUGIN_PATH'] = (
+            f"{qgis_plugin_paths}{path_sep}{existing_plugin}"
+            if existing_plugin else qgis_plugin_paths
+        )
 
     return env
 
@@ -1722,28 +1750,97 @@ async def debug_paths():
     }
 
     # 通过 subprocess 测试 QGIS（与 _execute_qgis 相同的调用方式）
+    # 使用与 build_qgis_code() 和 get_qgis_env() 一致的路径配置
     qgis_test_script = """
 import sys
 import os
-sys.path.insert(0, '/usr/share/qgis/python')
-sys.path.insert(0, '/usr/lib/python3/dist-packages')
+
+# 关键路径配置（与 qgisai.py 保持一致）
+for p in ['/usr/share/qgis/python', '/usr/lib/python3/dist-packages']:
+    if p not in sys.path:
+        sys.path.insert(0, p)
+for p in ['/usr/share/qgis/python/plugins', '/usr/lib/qgis/plugins', '/usr/lib/qgis']:
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 os.environ['GDAL_DATA'] = '/usr/share/gdal'
 os.environ['PROJ_LIB'] = '/usr/share/proj'
 
-from qgis.core import Qgis, processing
+# 自动检测 QGIS prefix path
+qgis_base = '/usr'
+for candidate in ['/usr', '/opt/qgis', '/usr/local/qgis']:
+    lib_dir = os.path.join(candidate, 'lib')
+    if os.path.isdir(lib_dir) and any(f.startswith('libqgis') for f in os.listdir(lib_dir) if os.path.isfile(os.path.join(lib_dir, f))):
+        qgis_base = candidate
+        break
+
+print(f"QGIS_PREFIX_DETECTED:{qgis_base}")
+
+# 检查关键路径
+paths_to_check = [
+    '/usr/share/qgis/python',
+    '/usr/lib/python3/dist-packages',
+    '/usr/share/qgis/python/plugins',
+    '/usr/lib/qgis/plugins',
+    '/usr/share/gdal',
+    '/usr/share/proj',
+]
+for path in paths_to_check:
+    exists = os.path.exists(path)
+    print(f"PATH_{path}:{'EXISTS' if exists else 'MISSING'}")
+
+# 使用与 build_qgis_code() 一致的初始化方式（类名是 Qgs* 不是 Qgis*）
+from qgis.core import Qgis, QgsApplication
 from processing.core.Processing import Processing
+from qgis import processing
+
+qgs = QgsApplication([], False)
+qgs.setPrefixPath(qgis_base, True)
+qgs.initQgis()
 Processing.initialize()
+
 print(f"QGIS_VERSION:{Qgis.QGIS_VERSION}")
-print(f"ALGORITHM_COUNT:{len(Processing.algs())}")
+
+key_algs = ['native:intersection', 'native:buffer', 'native:clip', 'native:reprojectlayer']
+for alg in key_algs:
+    try:
+        processing.algorithmHelp(alg)
+        print(f"ALG_{alg}:OK")
+    except Exception:
+        print(f"ALG_{alg}:MISSING")
+
+# 检查 PyQt5/PyQt6 可用性
+try:
+    import PyQt5
+    print("PYQT5:AVAILABLE")
+except ImportError:
+    print("PYQT5:MISSING")
+
+try:
+    import PyQt6
+    print("PYQT6:AVAILABLE")
+except ImportError:
+    print("PYQT6:MISSING")
 """
+
+    # 使用系统 Python 测试 QGIS（因为 QGIS 在系统级别）
+    # 虚拟环境只有 PyQt5，QGIS 模块在系统 Python 中
+    system_python = "/usr/bin/python3"
 
     try:
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", qgis_test_script,
+            system_python, "-c", qgis_test_script,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "GDAL_DATA": "/usr/share/gdal", "PROJ_LIB": "/usr/share/proj"}
+            env={
+                **os.environ,
+                "QT_QPA_PLATFORM": "offscreen",
+                "GDAL_DATA": "/usr/share/gdal",
+                "PROJ_LIB": "/usr/share/proj",
+                "PYTHONPATH": "/usr/share/qgis/python:/usr/lib/python3/dist-packages",
+                "QGIS_PLUGIN_PATH": "/usr/share/qgis/python/plugins:/usr/lib/qgis/plugins:/usr/lib/qgis"
+            }
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
         stdout_text = stdout.decode().strip()
@@ -1755,11 +1852,33 @@ print(f"ALGORITHM_COUNT:{len(Processing.algs())}")
 
         if proc.returncode == 0:
             qgis_info["qgis_module_importable"] = True
+            qgis_info["key_algorithms"] = {}
+            qgis_info["path_status"] = {}
+            qgis_info["pyqt_status"] = {}
             for line in stdout_text.splitlines():
-                if line.startswith("QGIS_VERSION:"):
+                if line.startswith("QGIS_PREFIX_DETECTED:"):
+                    qgis_info["detected_prefix"] = line.split(":", 1)[1]
+                elif line.startswith("QGIS_VERSION:"):
                     qgis_info["qgis_version"] = line.split(":", 1)[1]
                 elif line.startswith("ALGORITHM_COUNT:"):
                     qgis_info["algorithm_count"] = int(line.split(":", 1)[1])
+                elif line.startswith("ALG_"):
+                    # 格式: ALG_native:intersection:OK（算法名本身含冒号）
+                    rest = line[4:]
+                    if ":" in rest:
+                        alg_name, alg_status = rest.rsplit(":", 1)
+                        qgis_info["key_algorithms"][alg_name] = alg_status
+                elif line.startswith("PATH_"):
+                    # 解析路径状态: PATH_/usr/share/qgis/python:EXISTS
+                    parts = line.split(":", 1)
+                    if len(parts) == 2:
+                        path_name = parts[0].replace("PATH_", "")
+                        qgis_info["path_status"][path_name] = parts[1]
+                elif line.startswith("PYQT"):
+                    # 解析 PyQt 状态: PYQT5:AVAILABLE
+                    parts = line.split(":", 1)
+                    if len(parts) == 2:
+                        qgis_info["pyqt_status"][parts[0]] = parts[1]
             qgis_info["processing_available"] = True
             qgis_info["test_result"] = {"success": True, "message": "QGIS subprocess 测试成功"}
         else:
@@ -1813,6 +1932,7 @@ print(f"ALGORITHM_COUNT:{len(Processing.algs())}")
     # =========================================
     issues = []
     recommendations = []
+    warnings = []
 
     # 检查配置问题
     if not shp_base_dir.exists():
@@ -1828,12 +1948,54 @@ print(f"ALGORITHM_COUNT:{len(Processing.algs())}")
     if not qgis_info.get("qgis_module_importable"):
         issues.append("QGIS 模块无法导入")
         recommendations.append("请确保 QGIS 已正确挂载，且路径配置正确")
+        recommendations.append("提示：Docker中需确保QGIS路径 /usr/share/qgis/python 和 /usr/lib/python3/dist-packages 存在")
     elif not qgis_info.get("processing_available"):
         issues.append("QGIS Processing 模块不可用")
-        recommendations.append("请检查 QGIS 安装是否完整")
+        recommendations.append("请检查 QGIS 安装是否完整，processing 插件可能未正确安装")
     elif not qgis_test.get("success"):
         issues.append(f"QGIS 测试失败: {qgis_test.get('message', '未知错误')}")
-        recommendations.append("请检查 QGIS 路径配置")
+        recommendations.append("请检查 QGIS 路径配置和环境变量")
+
+    # 检查关键路径状态
+    path_status = qgis_info.get("path_status", {})
+    critical_paths = {
+        "/usr/share/qgis/python": "QGIS Python 模块",
+        "/usr/share/qgis/python/plugins": "Processing 插件",
+        "/usr/share/gdal": "GDAL 数据",
+        "/usr/share/proj": "PROJ 数据",
+    }
+    missing_paths = []
+    for path, desc in critical_paths.items():
+        status = path_status.get(path, "UNKNOWN")
+        if status != "EXISTS":
+            missing_paths.append(f"{desc} ({path})")
+    if missing_paths:
+        issues.append(f"关键路径缺失: {', '.join(missing_paths)}")
+        recommendations.append("请在 Dockerfile 中安装缺失的依赖包")
+
+    # 检查 PyQt 依赖
+    pyqt_status = qgis_info.get("pyqt_status", {})
+    if not pyqt_status.get("PYQT5") == "AVAILABLE" and not pyqt_status.get("PYQT6") == "AVAILABLE":
+        warnings.append("PyQt5/PyQt6 均未检测到，可能需要安装 python3-pyqt5")
+        recommendations.append("Dockerfile 中添加: apt-get install -y python3-pyqt5 python3-sip")
+    else:
+        pyqt_version = "PyQt5" if pyqt_status.get("PYQT5") == "AVAILABLE" else "PyQt6"
+        warnings.append(f"检测到 {pyqt_version}，QGIS GUI 依赖满足")
+
+    # 检查 QGIS prefix 检测结果
+    detected_prefix = qgis_info.get("detected_prefix")
+    if detected_prefix:
+        warnings.append(f"自动检测到 QGIS prefix: {detected_prefix}")
+        # 如果检测到的 prefix 与配置不一致，给出警告
+        if qgis_install_path and detected_prefix != qgis_install_path:
+            warnings.append(f"注意：检测到的 prefix ({detected_prefix}) 与配置 ({qgis_install_path}) 不同")
+
+    # 检查关键算法
+    key_algs = qgis_info.get("key_algorithms", {})
+    missing_algs = [alg for alg, status in key_algs.items() if status != "OK"]
+    if missing_algs:
+        issues.append(f"关键算法缺失: {', '.join(missing_algs)}")
+        recommendations.append("请重新安装 QGIS 或检查 processing 插件是否启用")
 
     # 检查数据文件问题
     readable_data_count = sum(1 for v in result["data_files"].values() if v["files_readable"])
@@ -1844,6 +2006,7 @@ print(f"ALGORITHM_COUNT:{len(Processing.algs())}")
     result["summary"] = {
         "status": "error" if issues else "ok",
         "issues": issues,
+        "warnings": warnings,
         "recommendations": recommendations,
         "readable_data_categories": readable_data_count,
     }
@@ -1868,6 +2031,23 @@ class AgentChatResponse(BaseModel):
 MAX_AGENT_LOOP = 5
 AGENT_TIMEOUT = 300.0
 
+_FULL_CROSS_KEYWORDS = (
+    "全交叉", "冲突检测", "检测冲突", "开始分析", "做分析", "交叉检测",
+    "两两相交", "全面检测", "运行分析", "执行分析",
+)
+
+
+def _user_wants_full_cross_detect(message: str) -> bool:
+    if not (message or "").strip():
+        return False
+    return any(kw in message for kw in _FULL_CROSS_KEYWORDS)
+
+
+def _user_wants_export_report(message: str) -> bool:
+    msg = (message or "").strip()
+    return any(kw in msg for kw in ("导出报告", "导出结果", "生成报告", "保存报告"))
+
+
 AGENT_SYSTEM_PROMPT = """你是一个国土空间规划智能分析助手，负责三区三线冲突检测分析。六类数据分类：urban_space(城镇空间)、agricultural_space(农业空间)、ecological_space(生态空间)、urban_boundary(城镇开发边界)、farmland_redline(永久基本农田保护红线)、ecological_redline(生态保护红线)。
 
 你可以调用工具执行操作。调用方式是回复中包含 <function>工具名</function> 和可选的 <args>参数JSON</args>。
@@ -1889,7 +2069,7 @@ AGENT_SYSTEM_PROMPT = """你是一个国土空间规划智能分析助手，负�
   4. 分析完成后你可以说"导出报告"来保存结果
   讲完流程后可以追问是否需要检查当前数据状态。
 - 问候/自我介绍（"你好""你是谁"）→ 直接简短回复，不调用工具。
-- 用户说"开始分析""检测冲突""做全交叉" → 先查数据就绪，再执行分析。
+- 用户说"开始分析""检测冲突""做全交叉" → 必须先 <function>check_data_ready</function>，收到结果后若 total_ready>=2 必须再调用 <function>run_full_cross_detect</function>，禁止只口头说"正在执行"而不调用工具。
 - 用户说"导出报告""导出结果""生成报告""保存报告" → 直接调用 export_report 工具，不要口头说"正在导出"。
 - 用户说"清除数据""清除分析""重新开始" → 直接调用 clear_uploaded_data 工具。
 - 每次最多调用一个工具，等待结果后再继续。回复用中文，简洁直接。"""
@@ -2491,7 +2671,6 @@ async def agent_chat(request: AgentChatRequest):
                     "model": settings.LM_STUDIO_MODEL,
                     "messages": messages,
                     "temperature": 0.3,
-                    "max_tokens": -1,
                 }
                 resp = await client.post(
                     f"{settings.LM_STUDIO_BASE_URL}/chat/completions",
@@ -2505,6 +2684,79 @@ async def agent_chat(request: AgentChatRequest):
 
                 func_match = re.search(r'<function>\s*(\S+?)\s*</function>', assistant_content)
                 if not func_match:
+                    # 小模型常只回复“正在执行…”却不带 <function> 标签，服务端兜底链式调用
+                    if (
+                        _user_wants_full_cross_detect(request.message)
+                        and "run_full_cross_detect" not in function_calls_made
+                        and "check_data_ready" in function_calls_made
+                    ):
+                        try:
+                            ready_info = json.loads(
+                                messages[-1]["content"].split("```json\n", 1)[1].split("\n```", 1)[0]
+                            )
+                        except (IndexError, json.JSONDecodeError, KeyError):
+                            ready_info = {}
+                        if ready_info.get("total_ready", 0) >= 2:
+                            logger.info(
+                                "[agent-chat] LLM 未调用 run_full_cross_detect，服务端自动链式执行"
+                            )
+                            chain_result = await _execute_agent_tool("run_full_cross_detect", {})
+                            function_calls_made.append("run_full_cross_detect")
+                            messages.append({
+                                "role": "assistant",
+                                "content": "<function>run_full_cross_detect</function>",
+                            })
+                            messages.append({
+                                "role": "user",
+                                "content": (
+                                    "工具 run_full_cross_detect 执行完毕，结果如下：\n"
+                                    f"```json\n{chain_result}\n```\n"
+                                    "请根据结果向用户汇报冲突检测结论，不要再次调用工具。"
+                                ),
+                            })
+                            continue
+
+                    if (
+                        iteration == 0
+                        and _user_wants_full_cross_detect(request.message)
+                        and not function_calls_made
+                    ):
+                        logger.info("[agent-chat] 首轮未调用工具，自动执行 check_data_ready")
+                        check_result = await _execute_agent_tool("check_data_ready", {})
+                        function_calls_made.append("check_data_ready")
+                        messages.append({
+                            "role": "assistant",
+                            "content": "<function>check_data_ready</function>",
+                        })
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "工具 check_data_ready 执行完毕，结果如下：\n"
+                                f"```json\n{check_result}\n```\n"
+                                "若 total_ready>=2 请继续调用 run_full_cross_detect。"
+                            ),
+                        })
+                        try:
+                            ready_info = json.loads(check_result)
+                        except json.JSONDecodeError:
+                            ready_info = {}
+                        if ready_info.get("total_ready", 0) >= 2:
+                            chain_result = await _execute_agent_tool("run_full_cross_detect", {})
+                            function_calls_made.append("run_full_cross_detect")
+                            messages.append({
+                                "role": "assistant",
+                                "content": "<function>run_full_cross_detect</function>",
+                            })
+                            messages.append({
+                                "role": "user",
+                                "content": (
+                                    "工具 run_full_cross_detect 执行完毕，结果如下：\n"
+                                    f"```json\n{chain_result}\n```\n"
+                                    "请根据结果向用户汇报，不要再次调用工具。"
+                                ),
+                            })
+                        continue
+
                     logger.info("[agent-chat] 未检测到函数调用，直接返回文本")
                     return AgentChatResponse(reply=assistant_content, function_calls=function_calls_made)
 
@@ -2523,10 +2775,27 @@ async def agent_chat(request: AgentChatRequest):
                 tool_result = await _execute_agent_tool(func_name, args)
 
                 messages.append({"role": "assistant", "content": assistant_content})
-                messages.append({
-                    "role": "user",
-                    "content": f"工具 {func_name} 执行完毕，结果如下：\n```json\n{tool_result}\n```\n请根据结果向用户汇报。如需继续操作可调用其他工具，否则直接回复用户。"
-                })
+                follow_up = (
+                    f"工具 {func_name} 执行完毕，结果如下：\n```json\n{tool_result}\n```\n"
+                    "请根据结果向用户汇报。如需继续操作可调用其他工具，否则直接回复用户。"
+                )
+                if func_name == "check_data_ready" and _user_wants_full_cross_detect(request.message):
+                    try:
+                        ready_info = json.loads(tool_result)
+                    except json.JSONDecodeError:
+                        ready_info = {}
+                    if ready_info.get("total_ready", 0) >= 2:
+                        logger.info(
+                            "[agent-chat] check_data_ready 后自动链式执行 run_full_cross_detect"
+                        )
+                        cross_result = await _execute_agent_tool("run_full_cross_detect", {})
+                        function_calls_made.append("run_full_cross_detect")
+                        follow_up += (
+                            "\n\n已自动执行 run_full_cross_detect，结果如下：\n"
+                            f"```json\n{cross_result}\n```\n"
+                            "请直接向用户汇报全交叉检测结论，不要再次调用工具。"
+                        )
+                messages.append({"role": "user", "content": follow_up})
 
             return AgentChatResponse(
                 reply="分析步骤较多，请精简需求或直接指定需要执行的操作。",

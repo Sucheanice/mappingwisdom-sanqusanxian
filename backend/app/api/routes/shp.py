@@ -30,6 +30,39 @@ def get_category_dir(category: str = "sanqu") -> Path:
     return SHP_BASE_DIR
 
 
+def _read_shp_geojson_wgs84(file_path: Path) -> dict:
+    """读取 SHP 并返回 WGS84 (EPSG:4326) GeoJSON，供地图定位与展示使用。"""
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gdf = gpd.read_file(file_path)
+
+    if gdf.empty:
+        return {"type": "FeatureCollection", "features": []}
+
+    if gdf.crs is not None:
+        try:
+            epsg = gdf.crs.to_epsg()
+            needs_reproject = epsg is None or epsg != 4326
+        except Exception:
+            crs_str = str(gdf.crs).upper()
+            needs_reproject = crs_str not in ("EPSG:4326", "WGS 84", "WGS84")
+        if needs_reproject:
+            try:
+                gdf = gdf.to_crs("EPSG:4326")
+            except Exception as crs_error:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"坐标系无法转换为 WGS84 (EPSG:4326)，当前 CRS: {gdf.crs}. "
+                        f"{str(crs_error)[:200]}"
+                    ),
+                )
+
+    return gdf.__geo_interface__
+
+
 class ShpFileInfo(BaseModel):
     filename: str
     size: Optional[int] = None
@@ -85,63 +118,21 @@ async def get_shapefile_geojson(
                 missing_files.append(ext)
 
         if missing_files:
-            # 尝试自动修复：创建缺失的索引文件
             try:
                 import fiona
-                # 使用 fiona 打开文件（fiona 更宽容）并验证
-                with fiona.open(file_path, 'r') as src:
+
+                with fiona.open(file_path, "r") as src:
                     pass
-            except Exception as repair_error:
+            except Exception:
                 raise HTTPException(
                     status_code=500,
-                    detail=f"SHP 文件缺少必要配套文件 ({', '.join(missing_files)})，无法读取。请确保上传时同时上传 .shx 和 .dbf 文件。"
+                    detail=(
+                        f"SHP 文件缺少必要配套文件 ({', '.join(missing_files)})，无法读取。"
+                        "请确保上传时同时上传 .shx 和 .dbf 文件。"
+                    ),
                 )
 
-        # 使用 fiona 打开（比 geopandas 更宽容）
-        try:
-            import fiona
-            features = []
-            with fiona.open(file_path, 'r') as src:
-                # 读取 CRS
-                try:
-                    src_crs = src.crs
-                    if src_crs and src_crs.to_epsg() and src_crs.to_epsg() != 4326:
-                        # 需要坐标转换，使用 geopandas
-                        import warnings
-                        with warnings.catch_warnings():
-                            warnings.simplefilter("ignore")
-                            gdf = gpd.read_file(file_path)
-                            if gdf.crs is not None:
-                                gdf = gdf.to_crs('EPSG:4326')
-                            geojson = gdf.__geo_interface__
-                            return geojson
-                except:
-                    pass
-
-                # 直接读取为 GeoJSON
-                for feature in src:
-                    features.append(feature)
-
-            geojson = {
-                "type": "FeatureCollection",
-                "features": features
-            }
-            return geojson
-        except Exception as fiona_error:
-            # 如果 fiona 也失败，尝试 geopandas
-            pass
-
-        # 使用 geopandas 作为备选
-        gdf = gpd.read_file(file_path)
-
-        if gdf.crs is not None and str(gdf.crs) not in ['EPSG:4326', 'WGS 84', 'WGS84']:
-            try:
-                gdf = gdf.to_crs('EPSG:4326')
-            except Exception as crs_error:
-                pass  # 如果 CRS 转换失败，尝试直接返回
-
-        geojson = gdf.__geo_interface__
-        return geojson
+        return _read_shp_geojson_wgs84(file_path)
 
     except HTTPException:
         raise

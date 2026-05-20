@@ -36,22 +36,30 @@ router = APIRouter()
 
 
 def get_qgis_install_path():
-    """获取QGIS安装路径（跨平台）"""
+    """获取QGIS安装路径（跨平台，自动检测）"""
     system = platform.system()
 
     if system == "Windows":
-        # Windows默认路径
+        # Windows: 常见 QGIS 安装路径，按版本从新到旧排序
         possible_paths = [
             r"E:\Program Files\QGIS 3.44.9",
+            r"E:\Program Files\QGIS 3.40.0",
+            r"C:\Program Files\QGIS 3.44.9",
+            r"C:\Program Files\QGIS 3.40.0",
             r"C:\Program Files\QGIS 3.34.0",
             r"C:\Program Files\QGIS 3.28.0",
+            r"C:\Program Files\QGIS 3.22.0",
             r"C:\Program Files (x86)\QGIS 3.34.0",
-            r"C:\OSGeo4W64\apps\qgis"
+            r"C:\OSGeo4W64\apps\qgis",
+            r"C:\OSGeo4W\apps\qgis",
         ]
         for path in possible_paths:
             if os.path.exists(path):
+                logger.info(f"[qgis] 找到 QGIS 安装路径: {path}")
                 return path
-        return r"C:\Program Files\QGIS 3.34.0"  # 默认值
+        # 如果都没找到，返回第一个作为默认值（代码会进一步验证）
+        logger.warning(f"[qgis] 未找到任何 QGIS 安装路径，使用默认值")
+        return r"E:\Program Files\QGIS 3.44.9"
 
     elif system == "Linux":
         # Linux常见路径
@@ -63,6 +71,7 @@ def get_qgis_install_path():
         ]
         for path in possible_paths:
             if os.path.exists(path):
+                logger.info(f"[qgis] 找到 QGIS 安装路径: {path}")
                 return path
         return "/usr"  # 默认值
 
@@ -72,7 +81,15 @@ def get_qgis_install_path():
     else:
         return "/usr"  # 默认值
 
-QGIS_INSTALL_PATH = os.getenv("QGIS_INSTALL_PATH", get_qgis_install_path())
+# 优先使用环境变量，但如果路径无效则自动检测
+_env_path = os.getenv("QGIS_INSTALL_PATH")
+if _env_path and Path(_env_path).exists():
+    QGIS_INSTALL_PATH = _env_path
+    logger.info(f"[qgis] 使用环境变量配置的 QGIS 路径: {QGIS_INSTALL_PATH}")
+else:
+    # 自动检测有效的 QGIS 安装路径
+    QGIS_INSTALL_PATH = get_qgis_install_path()
+    logger.info(f"[qgis] 自动检测到 QGIS 路径: {QGIS_INSTALL_PATH}")
 
 # 空间分析结果输出目录
 OUTPUTS_DIR = Path(os.getenv("OUTPUTS_DIR", "outputs"))
@@ -83,16 +100,43 @@ EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
 def build_qgis_code():
     """构建 QGIS 内联处理代码（扁平结构，避免脚本文件 segfault）"""
+    system = platform.system()
+    if system == "Windows":
+        python_path = os.path.join(QGIS_INSTALL_PATH, "apps", "qgis-ltr", "python")
+        plugins_path = os.path.join(python_path, "plugins")
+    else:
+        python_path = "/usr/share/qgis/python:/usr/lib/python3/dist-packages"
+        plugins_path = "/usr/share/qgis/python/plugins:/usr/lib/qgis/plugins"
+
     qgis_base = QGIS_INSTALL_PATH.replace("\\", "/")
     return f'''
 import sys, os, json
 
-qgis_base = r"{qgis_base}" if "{qgis_base}" != "/usr" else "/usr"
-plugins_path = "/usr/share/qgis/python/plugins"
-python_path = os.path.join(qgis_base, "apps", "qgis-ltr", "python") if "apps" in qgis_base else ""
-plugins_path = os.path.join(python_path, "plugins") if python_path else "/usr/share/qgis/python/plugins"
-if python_path: sys.path.insert(0, python_path)
-sys.path.insert(0, plugins_path)
+python_path = r"{python_path}"
+plugins_path = r"{plugins_path}"
+configured_base = r"{qgis_base}"
+
+qgis_base = configured_base
+for candidate in ['/usr', '/opt/qgis', '/usr/local/qgis']:
+    lib_dir = os.path.join(candidate, 'lib')
+    try:
+        if os.path.isdir(lib_dir) and any(
+            f.startswith('libqgis') for f in os.listdir(lib_dir)
+            if os.path.isfile(os.path.join(lib_dir, f))
+        ):
+            qgis_base = candidate
+            break
+    except OSError:
+        continue
+
+for p in python_path.split(":"):
+    p = p.strip()
+    if p and p not in sys.path:
+        sys.path.insert(0, p)
+for p in plugins_path.split(":"):
+    p = p.strip()
+    if p and p not in sys.path:
+        sys.path.insert(0, p)
 
 from qgis.core import QgsApplication, QgsProcessingContext, QgsProcessingFeedback
 from processing.core.Processing import Processing
@@ -263,7 +307,9 @@ def get_qgis_python():
     
     for p in candidates:
         if p.exists():
+            logger.info(f"[qgis] 找到 QGIS Python: {p}")
             return str(p)
+    logger.warning(f"[qgis] 未找到 QGIS Python，使用默认: {candidates[0]}")
     return str(candidates[0])
 
 
@@ -276,18 +322,27 @@ def get_qgis_env():
         path_sep = ";"
         qgis_bin_path = str(Path(QGIS_INSTALL_PATH) / "bin")
         qgis_python_path = f"{QGIS_INSTALL_PATH}/apps/qgis-ltr/python"
-        plugin_path = f"{QGIS_INSTALL_PATH}/apps/qgis-ltr/plugins"
-    else:
+        qgis_plugins_path = f"{QGIS_INSTALL_PATH}/apps/qgis-ltr/plugins"
+        env['PATH'] = f"{qgis_bin_path}{path_sep}{env.get('PATH', '')}"
+        env['PYTHONPATH'] = f"{qgis_python_path}{path_sep}{env.get('PYTHONPATH', '')}"
+        env['QGIS_PLUGIN_PATH'] = qgis_plugins_path
+        env['QT_QPA_PLATFORM'] = "offscreen"
+    elif system == "Linux":
         path_sep = ":"
-        qgis_bin_path = "/usr/lib/qgis/bin:/usr/bin"
-        # Ubuntu python3-qgis 的包路径
-        qgis_python_path = "/usr/lib/python3/dist-packages"
-        plugin_path = "/usr/share/qgis/python/plugins"
-    
-    env['PATH'] = f"{qgis_bin_path}{path_sep}{env.get('PATH', '')}"
-    env['PYTHONPATH'] = f"{qgis_python_path}{path_sep}{env.get('PYTHONPATH', '')}"
-    env['QGIS_PLUGINPATH'] = plugin_path
-    
+        qgis_python_paths = "/usr/share/qgis/python:/usr/lib/python3/dist-packages"
+        qgis_plugin_paths = "/usr/share/qgis/python/plugins:/usr/lib/qgis/plugins:/usr/lib/qgis"
+        env['PYTHONPATH'] = f"{qgis_python_paths}{path_sep}{env.get('PYTHONPATH', '')}"
+        env['QT_QPA_PLATFORM'] = "offscreen"
+        env['XDG_RUNTIME_DIR'] = "/tmp/runtime-root"
+        env['QGIS_PREFIX_PATH'] = "/usr"
+        env['GDAL_DATA'] = "/usr/share/gdal"
+        env['PROJ_LIB'] = "/usr/share/proj"
+        existing_plugin = env.get('QGIS_PLUGIN_PATH', '')
+        env['QGIS_PLUGIN_PATH'] = (
+            f"{qgis_plugin_paths}{path_sep}{existing_plugin}"
+            if existing_plugin else qgis_plugin_paths
+        )
+
     return env
 
 
@@ -327,6 +382,35 @@ async def _execute_qgis(task_params: Dict[str, Any]) -> Dict[str, Any]:
     if not result.get("success"):
         result["error"] = sanitize_str(result.get("error", ""))
         result["message"] = sanitize_str(f"QGIS处理失败: {result.get('error', '未知错误')}")
+
+    # 验证输出文件
+    output_path_str = task_params.get("output_path", "")
+    if output_path_str and result.get("success"):
+        output_path = Path(output_path_str)
+        if not output_path.exists():
+            return {
+                "success": False,
+                "error": f"QGIS 处理完成但输出文件未生成: {output_path_str}",
+                "message": "输出文件未生成"
+            }
+        try:
+            import geopandas as gpd
+            gdf = gpd.read_file(output_path_str)
+            feature_count = len(gdf)
+            logger.info(f"[qgis] 输出验证通过: {output_path.name}, {feature_count} 要素, {len(gdf.columns)} 字段")
+            result["feature_count"] = feature_count
+        except Exception as e:
+            logger.warning(f"[qgis] 输出文件无法读取，清理损坏文件: {output_path_str}: {e}")
+            for f in output_path.parent.glob(f"{output_path.stem}.*"):
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+            return {
+                "success": False,
+                "error": f"输出文件验证失败，已清理: {str(e)[:200]}",
+                "message": "输出文件验证失败"
+            }
 
     return result
 
@@ -901,9 +985,10 @@ async def run_full_cross_detect():
                         if not output_path_shp.exists():
                             reason = "QGIS 报告成功但输出文件未生成"
                         else:
-                            gdf = gpd.read_file(output_path_shp)
-                            conflict_count = len(gdf)
+                            # 优先使用 _execute_qgis 返回的 feature_count
+                            conflict_count = qgis_result.get("feature_count", 0)
                             if conflict_count > 0:
+                                gdf = gpd.read_file(output_path_shp)
                                 if gdf.crs and gdf.crs != 'EPSG:4326':
                                     gdf = gdf.to_crs('EPSG:4326')
                                 geojson = gdf.__geo_interface__

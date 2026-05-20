@@ -1,0 +1,41 @@
+# 部署到服务器时排除的文件/目录
+
+# Git
+.git/
+
+# 缓存文件
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/.pytest_cache/
+
+# Node
+node_modules/
+
+# Python
+.venv/
+venv/
+*.egg-info/
+
+# Docker
+.docker/
+
+# IDE
+.vscode/
+.idea/
+
+# 测试数据（可选，根据需要）
+# backend/testdata/
+# backend/exports/
+
+# 上传的文件（可选，通常服务器上已有）
+# backend/uploads/
+
+# 数据库文件（可选）
+# backend/data/*.db
+
+# 备份文件
+*.bak
+
+# 终端文件
+terminals/

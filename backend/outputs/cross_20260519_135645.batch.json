@@ -1,0 +1,22 @@
+{
+  "batch_id": "cross_20260519_135645",
+  "run_type": "全交叉检测",
+  "timestamp": "2026-05-19T13:57:00.790484",
+  "filenames": [
+    "cross_agricultural_space_ecological_redline_20260519_135645.shp",
+    "cross_agricultural_space_ecological_space_20260519_135646.shp",
+    "cross_agricultural_space_farmland_redline_20260519_135647.shp",
+    "cross_agricultural_space_urban_boundary_20260519_135648.shp",
+    "cross_agricultural_space_urban_space_20260519_135649.shp",
+    "cross_ecological_redline_ecological_space_20260519_135650.shp",
+    "cross_ecological_redline_farmland_redline_20260519_135651.shp",
+    "cross_ecological_redline_urban_boundary_20260519_135652.shp",
+    "cross_ecological_redline_urban_space_20260519_135653.shp",
+    "cross_ecological_space_farmland_redline_20260519_135654.shp",
+    "cross_ecological_space_urban_boundary_20260519_135655.shp",
+    "cross_ecological_space_urban_space_20260519_135656.shp",
+    "cross_farmland_redline_urban_boundary_20260519_135657.shp",
+    "cross_farmland_redline_urban_space_20260519_135658.shp",
+    "cross_urban_boundary_urban_space_20260519_135659.shp"
+  ]
+}

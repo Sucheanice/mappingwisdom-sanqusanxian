@@ -1,6 +1,7 @@
 
 # ========================================
 # 三调冲突检测系统 - Docker 部署
+# 使用官方 qgis/qgis 镜像，无需宿主机 QGIS
 # ========================================
 
 services:
@@ -26,35 +27,20 @@ services:
       - LM_STUDIO_BASE_URL=${LM_STUDIO_BASE_URL:-http://10.62.111.200:1234/v1}
       - LM_STUDIO_MODEL=${LM_STUDIO_MODEL:-qwen/qwen3.5-9b}
 
-
-      # QGIS
-      - QGIS_INSTALL_PATH=/usr
+      # QGIS 环境变量（qgis/qgis 镜像自带）
       - QT_QPA_PLATFORM=offscreen
-      - PYTHONPATH=/usr/share/qgis/python
-
-      # GDAL / PROJ
-      - GDAL_DATA=/usr/share/gdal
-      - PROJ_LIB=/usr/share/proj
+      - XDG_RUNTIME_DIR=/tmp/runtime-root
 
       # 输出目录
       - OUTPUTS_DIR=/app/outputs
       - EXPORTS_DIR=/app/exports
 
     volumes:
-      # QGIS 挂载
-      - /usr/lib/qgis:/usr/lib/qgis:ro
-      - /usr/share/qgis:/usr/share/qgis:ro
-      - /usr/share/gdal:/usr/share/gdal:ro
-      - /usr/share/proj:/usr/share/proj:ro
-      - /usr/lib/python3/dist-packages/qgis:/usr/lib/python3/dist-packages/qgis:ro
-
-      # 系统库挂载（解决 PyQt5/Gtk 依赖）
-      - /usr/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:ro
-
       # 项目数据
       - ./backend/outputs:/app/outputs
       - ./backend/exports:/app/exports
       - ./backend/data:/app/data
+      - ./backend/uploads:/app/uploads
 
     working_dir: /app
 
@@ -63,7 +49,7 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 40s
+      start_period: 60s
 
     networks:
       - app-network
@@ -93,4 +79,3 @@ services:
 networks:
   app-network:
     driver: bridge
-
